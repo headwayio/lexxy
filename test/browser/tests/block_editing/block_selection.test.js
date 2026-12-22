@@ -61,4 +61,74 @@ test.describe("Block selection", () => {
     await expect(focused).toHaveCount(1)
     await expect(focused).toContainText("Item two")
   })
+
+  test("Cmd+Shift+Down nests a list item under its previous sibling", async ({ editor, page }) => {
+    await editor.setValue("<ul><li>Parent</li><li>Child</li></ul>")
+    await editor.select("Child")
+    await page.keyboard.press("Escape")
+
+    const modifier = process.platform === "darwin" ? "Meta" : "Control"
+    await page.keyboard.press(`${modifier}+Shift+ArrowUp`)
+
+    // Lexical 0.44's ListItemNode.exportDOM folds a nested-list wrapper into
+    // the preceding <li>, so the serialized form is now standards-shaped nested
+    // list markup. The editor tree still uses the sibling wrapper.
+    await assertBlockHtml(
+      editor,
+      '<ul><li>Parent<ul><li>Child</li></ul></li></ul>'
+    )
+  })
+
+  test("Tab indents a list item in block-select mode", async ({ editor, page }) => {
+    await editor.setValue("<ul><li>First</li><li>Second</li></ul>")
+    await editor.select("Second")
+    await page.keyboard.press("Escape")
+    await page.keyboard.press("Tab")
+
+    await assertBlockHtml(
+      editor,
+      '<ul><li>First<ul><li>Second</li></ul></li></ul>'
+    )
+  })
+
+  test("Shift+Tab outdents a list item in block-select mode", async ({ editor, page }) => {
+    await editor.setValue(
+      '<ul><li>First</li><li class="lexxy-nested-listitem"><ul><li>Nested</li></ul></li></ul>'
+    )
+    await editor.select("Nested")
+    await page.keyboard.press("Escape")
+    await page.keyboard.press("Shift+Tab")
+
+    await assertBlockHtml(
+      editor,
+      "<ul><li>First</li><li>Nested</li></ul>"
+    )
+  })
+
+  test("Cmd+D duplicates the focused block", async ({ editor, page }) => {
+    await editor.setValue("<p>Original</p><p>Other</p>")
+    await editor.select("Original")
+    await page.keyboard.press("Escape")
+
+    const modifier = process.platform === "darwin" ? "Meta" : "Control"
+    await page.keyboard.press(`${modifier}+d`)
+
+    // Should have two copies of "Original"
+    const html = await editor.value()
+    const count = (html.match(/Original/g) || []).length
+    expect(count).toBe(2)
+  })
+
+  test("Cmd+Shift+Down at bottom of list promotes item", async ({ editor, page }) => {
+    await editor.setValue(
+      '<ul><li>Parent</li><li class="lexxy-nested-listitem"><ul><li>Nested</li></ul></li></ul>'
+    )
+    await editor.select("Nested")
+    await page.keyboard.press("Escape")
+
+    const modifier = process.platform === "darwin" ? "Meta" : "Control"
+    await page.keyboard.press(`${modifier}+Shift+ArrowDown`)
+
+    await assertBlockHtml(editor, "<ul><li>Parent</li><li>Nested</li></ul>")
+  })
 })
