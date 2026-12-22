@@ -1615,11 +1615,11 @@ lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__con
 }
 
 :where(.lexxy-slash-command__filter-suffix) {
-  color: var(--lexxy-color-ink-lighter, #9ca3af);
+  color: var(--lexxy-color-text-subtle, #6b7280);
 }
 
 :where(.lexxy-slash-command__shortcut) {
-  color: var(--lexxy-color-ink-lighter, #9ca3af);
+  color: var(--lexxy-color-text-subtle, #6b7280);
   font-size: 12px;
   font-family: var(--lexxy-font-mono, ui-monospace, monospace);
   margin-left: auto;
@@ -1645,7 +1645,7 @@ lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__con
   font-size: 11px;
   font-weight: 500;
   text-transform: uppercase;
-  color: var(--lexxy-color-ink-lighter, #9ca3af);
+  color: var(--lexxy-color-text-subtle, #6b7280);
   padding: 8px var(--lexxy-prompt-padding) 2px;
   letter-spacing: 0.05em;
   pointer-events: none;
@@ -1664,7 +1664,7 @@ lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__con
   justify-content: space-between;
   padding: 6px var(--lexxy-prompt-padding);
   margin-top: 6px;
-  color: var(--lexxy-color-ink-lighter, #9ca3af);
+  color: var(--lexxy-color-text-subtle, #6b7280);
   font-size: var(--lexxy-text-small);
   border-top: 1px solid var(--lexxy-color-ink-lightest, #e5e7eb);
   margin-top: 4px;
@@ -1698,6 +1698,7 @@ lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__con
 }
 
 :where(.lexxy-prompt-menu__filter) {
+  color: var(--lexxy-color-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

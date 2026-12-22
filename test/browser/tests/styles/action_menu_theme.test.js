@@ -31,6 +31,19 @@ test.describe("Action menu theme", () => {
     await expect(colors.getByText("Text color", { exact: true })).toHaveCSS("color", "rgb(190, 196, 207)")
   })
 
+  test("slash commands use text colors for hints and the shortcut search", async ({ page }) => {
+    await page.keyboard.press("ArrowRight")
+    await page.keyboard.press("Control+/")
+    const menu = page.locator(".lexxy-slash-menu")
+    await expect(menu.getByText("Basic blocks")).toHaveCSS("color", "rgb(190, 196, 207)")
+    await expect(menu.locator(".lexxy-slash-command__shortcut").first()).toHaveCSS("color", "rgb(190, 196, 207)")
+    await page.keyboard.type("heading")
+    const filter = menu.locator(".lexxy-prompt-menu__filter")
+    await expect(filter).toHaveText("/heading")
+    await expect(filter).toHaveCSS("color", "rgb(229, 231, 235)")
+    await expect(menu.locator(".lexxy-slash-command__filter-suffix").first()).toHaveCSS("color", "rgb(190, 196, 207)")
+  })
+
   test("block actions and the direct palette share the editor background", async ({ page }) => {
     await page.keyboard.press("Control+Alt+h")
     const main = page.locator("lexxy-block-actions:visible [data-panel=main]")
