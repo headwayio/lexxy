@@ -1,3 +1,4 @@
+import { $setItemMarker } from "../editor/list_item_marker"
 import LexxyExtension from "./lexxy_extension"
 import {
   $createParagraphNode,
@@ -26,8 +27,9 @@ import {
   OUTDENT_CONTENT_COMMAND
 } from "lexical"
 import { $createListItemNode, $createListNode, $isListItemNode, $isListNode } from "@lexical/list"
-import { $isCodeNode } from "@lexical/code"
-import { $isQuoteNode } from "@lexical/rich-text"
+import { $createCodeNode, $isCodeNode } from "@lexical/code"
+import { $isWrappedTableNode } from "../nodes/wrapped_table_node"
+import { $createHeadingNode, $createQuoteNode, $isQuoteNode } from "@lexical/rich-text"
 import { REMOVE_HIGHLIGHT_COMMAND, TOGGLE_HIGHLIGHT_COMMAND } from "./highlight_extension"
 import { getCSSFromStyleObject, getStyleObjectFromCSS } from "@lexical/selection"
 import { hasHighlightStyles } from "../helpers/format_helper"
@@ -36,6 +38,7 @@ import { $isStructuralWrapper, BLOCK_FOCUSED_CLASS, BLOCK_SELECTED_CLASS, BLOCK_
 import { extractHighlightFromCSS, mergeHighlightIntoCSS, removeHighlightFromCSS } from "../editor/block_selection/highlight_css"
 import { SelectionHistory } from "../editor/block_selection/selection_history"
 import { WrappedOriginTracker } from "../editor/block_selection/wrapped_origin"
+import { isMenuShortcut } from "../helpers/accessibility_helper"
 import { registerBulletMarkerColorSync } from "../editor/block_selection/bullet_color_sync"
 import { $generateNodesFromDOM } from "@lexical/html"
 import { parseHtml } from "../helpers/html_helper"
@@ -73,6 +76,7 @@ export class BlockSelectionExtension extends LexxyExtension {
   // up from the (stable) inner node after the update to find the real outer
   // key and rewrites selection/anchor/focus/wrappedOrigins accordingly.
   #pendingKeyResolutions = []
+  #blockActionsMenu = null
   #deleteNeighbors = null // { next, prev } keys after a delete, for arrow key navigation
   #selectionHistory = new SelectionHistory({
     snapshot: () => this.#snapshotSelectionState(),
@@ -120,6 +124,7 @@ export class BlockSelectionExtension extends LexxyExtension {
   dispose() {
     this.editorElement.removeAttribute("data-block-editing")
     this.#exitBlockSelectMode()
+    this.#blockActionsMenu?.remove()
     for (const fn of this.#cleanupFns) fn()
     this.#cleanupFns = []
   }
@@ -850,6 +855,10 @@ export class BlockSelectionExtension extends LexxyExtension {
     return !!this.editorElement.querySelector(".lexxy-prompt-menu--visible")
   }
 
+  #isBlockActionsMenuOpen() {
+    return this.#blockActionsMenu && !this.#blockActionsMenu.hidden
+  }
+
   #handleKeydown(event) {
     if (!this.editor) return
 
@@ -857,6 +866,14 @@ export class BlockSelectionExtension extends LexxyExtension {
     // In particular, Escape belongs to the caption field or toolbar first.
     if (!this.root?.contains(event.target)) return
     if (event.target.closest("input, textarea, select, button")) return
+
+    // ⌘⇧H applies last used color in both edit and block select modes
+    if ((event.metaKey || event.ctrlKey) && event.shiftKey && (event.key === "h" || event.key === "H")) {
+      event.preventDefault()
+      event.stopPropagation()
+      this.#applyLastUsedColor()
+      return
+    }
 
     // ⌘⇧X strikethrough in both edit and block select modes
     // (Lexical doesn't register this shortcut — only the toolbar button works)
@@ -873,6 +890,7 @@ export class BlockSelectionExtension extends LexxyExtension {
 
     if (!this.isBlockSelectMode) return
     if (this.#isPromptOpen()) return
+    if (this.#isBlockActionsMenuOpen()) return
 
     switch (event.key) {
       case "ArrowUp": {
@@ -1002,6 +1020,14 @@ export class BlockSelectionExtension extends LexxyExtension {
         event.preventDefault()
         event.stopPropagation()
         this.#handleIndentOutdent(event.shiftKey)
+        break
+
+      case "/":
+        if (isMenuShortcut(event)) {
+          event.preventDefault()
+          event.stopPropagation()
+          if (!event.repeat) this.#openBlockActionsMenu()
+        }
         break
 
       case "d":
@@ -1204,6 +1230,151 @@ export class BlockSelectionExtension extends LexxyExtension {
     }
   }
 
+  #openBlockActionsMenu() {
+    if (!this.#focusKey) return
+
+    const focusedEl = this.editor.getElementByKey(this.#focusKey)
+    if (!focusedEl) return
+
+    // Lazy-create the menu element
+    if (!this.#blockActionsMenu) {
+      this.#blockActionsMenu = document.createElement("lexxy-block-actions")
+      this.#blockActionsMenu.hidden = true
+      this.editorElement.appendChild(this.#blockActionsMenu)
+    }
+
+    // Determine per-block-type restrictions for the turn-into menu.
+    // Each non-text block type has a distinct set of allowed conversions.
+    let blockRestriction = null // null = no restrictions (regular text block)
+    let canUnwrapFromQuote = false
+    let unwrapListType = null
+    let isPlainParagraph = false
+    this.editor.getEditorState().read(() => {
+      const node = $getNodeByKey(this.#focusKey)
+      if (!node) return
+
+      // Walk UP to the outermost LI/Quote in the chain. Gives us a stable
+      // anchor to drill back down from, so the detection works whether
+      // focus lands on the wrapper or on the inner content.
+      let outermost = node
+      for (let cursor = node.getParent(); cursor; cursor = cursor.getParent()) {
+        if ($isListItemNode(cursor) || $isQuoteNode(cursor)) outermost = cursor
+        else break
+      }
+
+      // Drill back down through LI/Quote layers to find the innermost
+      // non-wrapper content. If we don't descend past `outermost`, the
+      // chain is a plain text LI or plain text blockquote (no wrapped
+      // content) — wrap flags stay off below.
+      let inner = outermost
+      while ($isListItemNode(inner) || $isQuoteNode(inner)) {
+        const child = inner.getChildren().find(c =>
+          ($isElementNode(c) || $isDecoratorNode(c))
+          && !$isListNode(c) && !$isParagraphNode(c)
+        )
+        if (!child) break
+        inner = child
+      }
+
+      // Content-shape restriction gates turn-into commands (Text/Heading/
+      // Code). Wrap commands are not gated here.
+      if ($isCodeNode(inner)) {
+        blockRestriction = "code"
+      } else if ($isWrappedTableNode(inner)) {
+        blockRestriction = "table"
+      } else if ($isDecoratorNode(inner)) {
+        blockRestriction = "decorator"
+      }
+
+      // Wrap flags arm the top-level "Remove X" buttons.
+      //
+      // Lists: any list item (plain text or wrapped) gets a "Remove
+      // Bullet"/"Remove Numbered" affordance — both eject the item to
+      // root via #extractContentToRoot, splitting the surrounding list.
+      //
+      // Quotes: only when the blockquote actually wraps non-text content
+      // (`inner !== outermost`). A plain-text blockquote is its own block
+      // and uses Turn into → Text to convert.
+      //
+      // When BOTH wrappers are present, the top-level "Remove X" button
+      // reports the outermost wrapper only — the handler
+      // (#extractContentToRoot) strips the entire chain regardless of which
+      // label was clicked, so showing two buttons that do the same thing
+      // is a UX trap. `outermost` (above) already identifies the outer
+      // wrapper; use it to pick one, and hide the other.
+      if ($isListItemNode(outermost)) {
+        const list = outermost.getParent()
+        if ($isListNode(list)) unwrapListType = list.getListType()
+      } else if ($isQuoteNode(outermost) && inner !== outermost) {
+        canUnwrapFromQuote = true
+      } else if ($isParagraphNode(outermost)) {
+        // Plain text paragraph at root: Turn into bullet/numbered/quote
+        // labels itself as a CONVERSION (plain "Bullet list", "Quote")
+        // rather than a WRAP ("Wrap in bullet list") since the source
+        // block is just text — no inner block survives the change.
+        isPlainParagraph = true
+      }
+    })
+
+    this.#blockActionsMenu.show({
+      anchorElement: focusedEl,
+      editorElement: this.editorElement,
+      onAction: (action) => this.#handleBlockAction(action),
+      onClose: () => this.root?.focus({ preventScroll: true }),
+      blockRestriction,
+      canUnwrapFromQuote,
+      unwrapListType,
+      isPlainParagraph
+    })
+
+    this.#blockActionsMenu.focus()
+  }
+
+  #applyLastUsedColor() {
+    try {
+      const stored = localStorage.getItem("lexxy-last-color")
+      if (!stored) return
+      const last = JSON.parse(stored)
+      if (!last?.style || !last?.value) return
+
+      if (this.isBlockSelectMode) {
+        this.#handleBlockAction({ type: "color", style: last.style, value: last.value })
+      } else {
+        // In edit mode, apply directly to the current text selection
+        this.editor.dispatchCommand(TOGGLE_HIGHLIGHT_COMMAND, { [last.style]: last.value })
+      }
+    } catch { /* localStorage may be unavailable */ }
+  }
+
+  #handleBlockAction(action) {
+    switch (action.type) {
+      case "turn-into":
+        this.#convertBlockType(action.command)
+        break
+
+      case "color":
+        this.#applyColorToSelectedBlocks(action.style, action.value)
+        break
+
+      case "remove-color":
+        this.#applyColorToSelectedBlocks(null, null)
+        break
+
+      case "remove-quote":
+      case "remove-list":
+        this.#extractContentToRoot()
+        break
+
+      case "duplicate":
+        this.#handleDuplicate()
+        break
+
+      case "delete":
+        this.#handleDelete()
+        break
+    }
+  }
+
   // Apply color to ALL text nodes in all selected blocks (and their children).
   // Skips code blocks. Pass null values to remove color.
   #applyColorToSelectedBlocks(styleProp, value) {
@@ -1283,6 +1454,359 @@ export class BlockSelectionExtension extends LexxyExtension {
     }, { tag: HISTORY_MERGE_TAG })
 
     this.#syncAndRefocus()
+  }
+
+  // Convert selected blocks to a different block type. For list items,
+  // this extracts the item from its list (splitting the list around it)
+  // and inserts the new block type at that position. For list-to-list
+  // conversions, it just changes the list item type.
+  #convertBlockType(command) {
+    const scrollY = window.scrollY
+    const isListCommand = command === "insertUnorderedList" || command === "insertOrderedList"
+    const listType = command === "insertUnorderedList" ? "bullet" : "number"
+
+    // Snapshot block-select state before the editor update so Cmd+Z
+    // restores the original selection (not just the pre-conversion DOM).
+    this.#selectionHistory.push()
+
+    this.editor.update(() => {
+      const newSelectedKeys = new Set()
+      const replacedKeys = new Set()
+      // Snapshot keys before the loop. Some branches (toggle-unwrap via
+      // #unwrapWrappedLiToRootInPlace) call
+      // #updateKeyAfterUnwrap which mutates this.#selectedBlockKeys mid-
+      // loop — without a snapshot, the new post-extract key gets iterated
+      // next and re-wrapped through the non-list-block branch below.
+      const initialKeys = [ ...this.#selectedBlockKeys ]
+
+      for (const key of initialKeys) {
+        const node = $getNodeByKey(key)
+        if (!node) continue
+
+        // Tables preserve cell data only when wrapped (list or quote). Skip
+        // text-conversion commands that would replace the table with a
+        // non-table node; allow list/quote commands through so the table
+        // gets wrapped in a list item or blockquote. The menu already
+        // restricts single-block selections to Text + Color only, so this
+        // guard primarily protects tables dragged into multi-block Turn
+        // intos alongside other blocks.
+        const isTable = $isWrappedTableNode(node)
+          || ($isListItemNode(node) && node.getChildren().some($isWrappedTableNode))
+        if (isTable && !isListCommand && command !== "insertQuoteBlock") {
+          newSelectedKeys.add(key)
+          continue
+        }
+
+        if ($isListItemNode(node)) {
+          const wrappedChild = node.getChildren().find(c =>
+            ($isElementNode(c) || $isDecoratorNode(c))
+              && !$isListNode(c) && !$isParagraphNode(c)
+          )
+          const parentList = node.getParent()
+
+          if (isListCommand && wrappedChild && $isListNode(parentList)) {
+            if (parentList.getListType() !== listType) {
+              $setItemMarker(node, listType)
+            } else {
+              // Already this kind of list, so swapping is meaningless and the
+              // useful action is to unwrap: a wrapped heading becomes a plain
+              // bullet. Strip the wrapper in place rather than peeling the
+              // item out to root — nothing about the list itself changes, so
+              // this stays safe when several items in the same list are
+              // selected, which is what made the old peel-out path unsafe.
+              for (const child of [ ...wrappedChild.getChildren() ]) {
+                node.append(child)
+              }
+              wrappedChild.remove()
+              this.#wrappedOrigins.untrack(node)
+            }
+            newSelectedKeys.add(node.getKey())
+          } else if (isListCommand) {
+            $setItemMarker(node, listType)
+            newSelectedKeys.add(node.getKey())
+          } else if (command === "setFormatParagraph") {
+            // Turn into → Text on a list item ejects the item out of its
+            // list to root as a plain paragraph, splitting the surrounding
+            // list around it so siblings keep their position. Wrapped LIs
+            // first get their wrapper stripped (so the heading/code/etc.
+            // becomes inline content in the LI), then the LI is ejected.
+            if (wrappedChild) {
+              for (const child of [ ...wrappedChild.getChildren() ]) {
+                node.append(child)
+              }
+              wrappedChild.remove()
+              this.#wrappedOrigins.untrack(node)
+            }
+            if ($isListNode(parentList)) {
+              this.#splitAndExtractToRoot(node)
+              replacedKeys.add(key)
+            } else {
+              newSelectedKeys.add(node.getKey())
+            }
+          } else {
+            // List item → wrapped block: convert inline content to a wrapped
+            // block element (e.g., heading, quote) inside the list item.
+            this.#wrapListItemContent(node, command)
+            newSelectedKeys.add(node.getKey())
+          }
+        } else if ($isDecoratorNode(node) || $isWrappedTableNode(node)) {
+          // Non-text blocks (attachment, table) — Lexical's command
+          // handlers operate on RangeSelection of text content and silently
+          // no-op on a NodeSelection. Wrap the node manually so list/quote
+          // commands work. Heading/paragraph/code conversions don't apply.
+          // (Code blocks are excluded here — they go through the standard
+          // dispatch path below since they DO have selectable text content.)
+          if (isListCommand) {
+            // Decorator + list command. Behavior depends on what wraps it:
+            //   already in a list of the same type → no-op (the wrapping
+            //     LI is already this type; "Remove Bullet/Numbered" at
+            //     top level handles unwrap)
+            //   already in a list of the other type → swap UL↔OL in place
+            //   already in a blockquote → swap quote wrapper for list wrapper
+            //   otherwise → wrap in new list + listItem
+            const parent = node.getParent()
+            if ($isListItemNode(parent) && $isListNode(parent.getParent())) {
+              const parentList = parent.getParent()
+              if (parentList.getListType() !== listType) {
+                $setItemMarker(parent, listType)
+                replacedKeys.add(key)
+              }
+              newSelectedKeys.add(parent.getKey())
+            } else if ($isQuoteNode(parent)) {
+              const list = $createListNode(listType)
+              const listItem = $createListItemNode()
+              list.append(listItem)
+              parent.replace(list)
+              listItem.append(node)
+              this.#wrappedOrigins.trackUser(listItem)
+              newSelectedKeys.add(listItem.getKey())
+              replacedKeys.add(key)
+            } else {
+              const list = $createListNode(listType)
+              const listItem = $createListItemNode()
+              list.append(listItem)
+              node.replace(list)
+              listItem.append(node)
+              this.#wrappedOrigins.trackUser(listItem)
+              newSelectedKeys.add(listItem.getKey())
+              replacedKeys.add(key)
+            }
+          } else if (command === "insertQuoteBlock") {
+            // Decorator + quote command. Behavior:
+            //   already in a blockquote → unwrap (return to root)
+            //   otherwise → wrap in quote where it stands, including
+            //     inside a list item, so the list is left intact
+            const parent = node.getParent()
+            if ($isQuoteNode(parent)) {
+              parent.replace(node)
+              newSelectedKeys.add(node.getKey())
+              replacedKeys.add(key)
+            } else {
+              const quote = $createQuoteNode()
+              node.replace(quote)
+              quote.append(node)
+              newSelectedKeys.add(quote.getKey())
+              replacedKeys.add(key)
+            }
+          } else {
+            // Heading / paragraph / code — not meaningful for decorators.
+            newSelectedKeys.add(node.getKey())
+          }
+        } else if (isListCommand) {
+          // Non-list block → list. Behavior varies by the block's context:
+          //   inside a blockquote (node's parent is Quote): swap the quote
+          //     wrapper for a list wrapper (preserves the inner block —
+          //     the user already opted out of quoted context by using an
+          //     explicit list command on quoted content).
+          //   paragraph: text nodes move directly into the list item
+          //     (`<li><p>` collapses to a plain bullet visually).
+          //   otherwise (heading, quote, code): the block itself becomes
+          //     the wrapped child of the list item. Preserves block type
+          //     AND — because wrapped list items can carry nested children
+          //     via structural wrappers — makes the block a valid nest
+          //     target.
+          //
+          // Adjacent same-type lists merge during reconciliation, so
+          // consecutive converted items end up in one list.
+          const quoteParent = $isQuoteNode(node.getParent()) ? node.getParent() : null
+          if (quoteParent) {
+            const list = $createListNode(listType)
+            const listItem = $createListItemNode()
+            list.append(listItem)
+            quoteParent.replace(list)
+            listItem.append(node)
+            this.#wrappedOrigins.trackUser(listItem)
+            newSelectedKeys.add(listItem.getKey())
+            replacedKeys.add(key)
+          } else if ($isParagraphNode(node)) {
+            const list = $createListNode(listType)
+            const listItem = $createListItemNode()
+            list.append(listItem)
+            for (const child of [ ...node.getChildren() ]) {
+              listItem.append(child)
+            }
+            node.replace(list)
+            newSelectedKeys.add(listItem.getKey())
+            replacedKeys.add(key)
+          } else {
+            const list = $createListNode(listType)
+            const listItem = $createListItemNode()
+            list.append(listItem)
+            node.replace(list)
+            listItem.append(node)
+            this.#wrappedOrigins.trackUser(listItem)
+            newSelectedKeys.add(listItem.getKey())
+            replacedKeys.add(key)
+          }
+        } else if (command === "insertQuoteBlock" && !$isQuoteNode(node)) {
+          // Non-quote block + quote command (paragraph, heading, code,
+          // anything else — decorators/tables are handled earlier).
+          // Behavior:
+          //   already in a blockquote → unwrap (promote to root)
+          //   otherwise → wrap in a new blockquote where it stands,
+          //     including inside a list item, preserving the inner
+          //     block intact (heading keeps heading styling, paragraph
+          //     stays a paragraph, code stays a code block).
+          const parent = node.getParent()
+          if ($isQuoteNode(parent)) {
+            parent.replace(node)
+            newSelectedKeys.add(node.getKey())
+            replacedKeys.add(key)
+          } else {
+            const quote = $createQuoteNode()
+            node.replace(quote)
+            quote.append(node)
+            newSelectedKeys.add(quote.getKey())
+            replacedKeys.add(key)
+          }
+        } else if (command === "insertQuoteBlock" && $isQuoteNode(node)
+                   && node.getChildren().every(c =>
+                     ($isElementNode(c) || $isDecoratorNode(c))
+                     && !$isListNode(c) && !$isParagraphNode(c)
+                   )) {
+          // Toggle: Turn into Quote on a blockquote wrapping non-text
+          // content (decorator, HR, code, heading) removes the wrapper.
+          // Promotes each wrapped block to the quote's former position in
+          // order. Text-only blockquotes fall through to the replace path
+          // below since their TextNode children can't live at root without
+          // a paragraph wrapper.
+          const children = [ ...node.getChildren() ]
+          const first = children[0]
+          node.replace(first)
+          let ref = first
+          for (let i = 1; i < children.length; i++) {
+            ref.insertAfter(children[i])
+            ref = children[i]
+          }
+          newSelectedKeys.add(first.getKey())
+          replacedKeys.add(key)
+        } else {
+          // Non-list block → non-list block (paragraph, heading, quote,
+          // code): replace the node with a new block of the target type,
+          // moving children across. Doing this directly (instead of via
+          // editor.dispatchCommand → $setBlocksType inside our outer
+          // editor.update) keeps each iteration independent — Lexical's
+          // command pipeline running synchronously inside our update can
+          // produce surprising no-ops when chained per-iteration, which made
+          // multi-block turn-into only convert the first item.
+          const newBlock = this.#createBlockForCommand(command)
+          if (!newBlock) {
+            newSelectedKeys.add(node.getKey())
+            continue
+          }
+          for (const child of [ ...node.getChildren?.() || [] ]) {
+            newBlock.append(child)
+          }
+          node.replace(newBlock)
+          newSelectedKeys.add(newBlock.getKey())
+          replacedKeys.add(key)
+        }
+      }
+
+      // Merge keys from #extractListItemAsBlock with new keys.
+      // Only include nodes still attached to the document tree —
+      // replaced nodes (e.g., paragraph → heading) linger in the
+      // node map as orphans during the update callback. Skip keys we
+      // explicitly replaced (e.g., decorator → list item wrapper) so the
+      // merge doesn't resurrect them alongside their new wrapper.
+      for (const key of this.#selectedBlockKeys) {
+        if (replacedKeys.has(key)) continue
+        if (!newSelectedKeys.has(key)) {
+          const node = $getNodeByKey(key)
+          if (node && node.getParent() !== null) newSelectedKeys.add(key)
+        }
+      }
+
+      // Update selection to the converted blocks
+      this.#previousSelectedKeys = new Set(this.#selectedBlockKeys)
+      this.#selectedBlockKeys = newSelectedKeys
+      if (newSelectedKeys.size > 0) {
+        const keys = [ ...newSelectedKeys ]
+        this.#anchorKey = keys[0]
+        this.#focusKey = keys[keys.length - 1]
+      }
+
+      // Ensure Lexical selection is null for block select mode
+      $setSelection(null)
+    }, { tag: HISTORY_PUSH_TAG })
+
+    this.#syncAndRefocus()
+    queueMicrotask(() => window.scrollTo(window.scrollX, scrollY))
+  }
+
+  // Convert a list item's inline content into a wrapped block element
+  // (heading, quote, etc.) that stays inside the list. If the item already
+  // contains a wrapped block, change its type instead of double-wrapping.
+  #wrapListItemContent(node, command) {
+    const newBlock = this.#createBlockForCommand(command)
+    if (!newBlock) return
+
+    const children = node.getChildren()
+
+    // Already wrapped? Just swap the wrapped element type.
+    const existingWrapped = children.find(c =>
+      $isElementNode(c) && !$isListNode(c) && !$isParagraphNode(c)
+    )
+    if (existingWrapped) {
+      // Move existing wrapped content's children into the new block
+      for (const child of [ ...existingWrapped.getChildren() ]) {
+        newBlock.append(child)
+      }
+      existingWrapped.replace(newBlock)
+    } else {
+      // Regular list item with inline content → wrap in block element
+      for (const child of [ ...children ]) {
+        if ($isListNode(child)) continue // skip nested lists
+        newBlock.append(child)
+      }
+      // Insert the block as the first child (before any nested lists)
+      const firstChild = node.getFirstChild()
+      if (firstChild) {
+        firstChild.insertBefore(newBlock)
+      } else {
+        node.append(newBlock)
+      }
+    }
+
+    // Track as a user-wrapped block (persists through arrow movement,
+    // only outdented via Shift+Tab).
+    this.#wrappedOrigins.trackUser(node)
+  }
+
+  // Extract a list item from its parent list, convert it to the target
+  // block type, and split the list around it. Items after the extracted
+  // item (including nested children) form a new list below the new block.
+  #createBlockForCommand(command) {
+    switch (command) {
+      case "setFormatParagraph": return $createParagraphNode()
+      case "setFormatHeadingXLarge": return $createHeadingNode("h1")
+      case "setFormatHeadingLarge": return $createHeadingNode("h2")
+      case "setFormatHeadingMedium": return $createHeadingNode("h3")
+      case "setFormatHeadingSmall": return $createHeadingNode("h4")
+      case "insertQuoteBlock": return $createQuoteNode()
+      case "insertCodeBlock": return $createCodeNode("plain")
+      default: return null
+    }
   }
 
   #handleDuplicate() {
@@ -4842,7 +5366,7 @@ export class BlockSelectionExtension extends LexxyExtension {
         // Don't intercept Enter when a prompt menu (slash commands, turn-into,
         // etc.) or block actions menu is open — Enter selects the menu item.
         // Option+Enter falls through to Lexical's default (paragraph inside the LI).
-        if (this.editorElement.hasOpenPrompt) return false
+        if (this.editorElement.hasOpenPrompt || this.#isBlockActionsMenuOpen()) return false
         if (event.altKey) return false
 
         const selection = $getSelection()
@@ -5475,6 +5999,217 @@ export class BlockSelectionExtension extends LexxyExtension {
       this.#cleanupEmptyList(currentList)
       this.#updateKeyAfterUnwrap(nodeKey, extracted.getKey())
     }
+  }
+
+  // Extract a list item (or blockquote-wrapped list item) to root while
+  // preserving the visual vertical position and the indent depth of every
+  // surrounding sibling. Walks up through every containing list, splitting
+  // each around the path: items before the ancestor-at-this-level stay in
+  // the original tree; items after go into a freshly-created "after" list
+  // that re-wraps at each level with a new structural-wrapper LI so the
+  // after-tree retains the same nesting shape. The focused item ends up at
+  // root, between the preserved before-tree and the rebuilt after-tree.
+  #splitAndExtractToRoot(node) {
+    if (!$isListItemNode(node)) return
+
+    const sourceList = node.getParent()
+    if (!$isListNode(sourceList)) return
+
+    // Build the after-tree bottom-up by walking the containing lists.
+    let afterListBelow = null // the after-list at the level we just processed
+    let currentSplitNode = node
+    let currentList = sourceList
+    let rootList = null
+
+    for (let guard = 0; guard < 50; guard++) {
+      // Collect siblings that follow the split point in this list; detach them.
+      const afterItems = []
+      let sib = currentSplitNode.getNextSibling()
+      while (sib) { afterItems.push(sib); sib = sib.getNextSibling() }
+      for (const item of afterItems) item.remove()
+
+      // The next-level after-content starts with a structural wrapper holding
+      // the deeper after-list (if any), followed by this level's trailing
+      // siblings. Skip building an empty wrapper when nothing exists below.
+      const thisLevelAfter = []
+      if (afterListBelow && afterListBelow.getChildrenSize() > 0) {
+        const wrapper = $createListItemNode()
+        wrapper.append(afterListBelow)
+        thisLevelAfter.push(wrapper)
+      }
+      for (const item of afterItems) thisLevelAfter.push(item)
+
+      afterListBelow = thisLevelAfter.length > 0
+        ? (() => {
+            const list = $createListNode(currentList.getListType())
+            for (const item of thisLevelAfter) list.append(item)
+            return list
+          })()
+        : null
+
+      // Walk up one level: currentList's parent is either a structural
+      // wrapper LI (continue splitting) or the editor root (stop, we've
+      // reached the outermost containing list).
+      const listParent = currentList.getParent()
+      if (!$isListItemNode(listParent)) {
+        rootList = currentList
+        break
+      }
+      currentSplitNode = listParent
+      currentList = listParent.getParent()
+      if (!$isListNode(currentList)) {
+        rootList = listParent.getParent()
+        break
+      }
+    }
+
+    if (!rootList) return
+
+    // Extract the focused item's content and remove the now-empty LI.
+    // For wrapped LIs, #extractWrappedContent peels the heading/code/etc.
+    // out as-is. For plain text LIs (no wrapped child) it returns null —
+    // wrap the inline children in a fresh ParagraphNode so the eject
+    // path always lands a real block at root. Used by Remove Bullet
+    // (text LIs become paragraphs at root) and Turn into → Text (caller
+    // strips the wrapped child first, then this fallback handles the
+    // resulting plain-text LI).
+    let extracted = this.#extractWrappedContent(node)
+    if (!extracted) {
+      const inlineChildren = node.getChildren().filter(c => !$isListNode(c))
+      if (inlineChildren.length > 0) {
+        const paragraph = $createParagraphNode()
+        for (const child of inlineChildren) paragraph.append(child)
+        extracted = paragraph
+      }
+    }
+    if (!extracted) return
+    const oldKey = node.getKey()
+    const originalList = node.getParent()
+
+    // Capture the structural-wrapper ancestor chain BEFORE detaching node.
+    // ListNode.canBeEmpty() is false, so removing the last child of
+    // originalList triggers Lexical's cascade which auto-removes the now-
+    // empty list and leaves its wrapper LI as an empty <li><br></li>.
+    // #cleanupEmptyList can't help because originalList is already detached
+    // by that point. We destroy any wrappers the cascade left behind.
+    const wrapperAncestors = []
+    let ancestor = originalList?.getParent()
+    while ($isListItemNode(ancestor) && $isStructuralWrapper(ancestor)) {
+      wrapperAncestors.push(ancestor)
+      const grandList = ancestor.getParent()
+      if (!$isListNode(grandList)) break
+      ancestor = grandList.getParent()
+    }
+
+    // Capture the placement anchors at root BEFORE mutating the tree.
+    // node.remove() may empty rootList (when node was the only remaining
+    // descendant after the trailing-siblings split), and Lexical's
+    // ListNode.canBeEmpty()=false cascade then auto-detaches rootList,
+    // leaving us with no anchor for rootList.insertAfter(). Capturing
+    // rootList's parent + next-sibling up front lets us recover.
+    const rootParent = rootList.getParent()
+    const rootAnchorNext = rootList.getNextSibling()
+
+    node.remove()
+    if (originalList && $isListNode(originalList)) this.#cleanupEmptyList(originalList)
+    for (const wrapper of wrapperAncestors) {
+      if (wrapper.getParent() && wrapper.getChildrenSize() === 0) {
+        this.#forceDestroyWrapper(wrapper.getKey())
+      }
+    }
+
+    // Place the extracted content at root, immediately after the original
+    // root-level list. If rootList survived, insert after it. If Lexical
+    // cascaded it away, fall back to the next-sibling anchor (or append
+    // to root if rootList was the last block).
+    if (rootList.getParent()) {
+      rootList.insertAfter(extracted)
+    } else if (rootAnchorNext && rootAnchorNext.getParent()) {
+      rootAnchorNext.insertBefore(extracted)
+    } else if (rootParent) {
+      rootParent.append(extracted)
+    } else {
+      return
+    }
+    if (afterListBelow && afterListBelow.getChildrenSize() > 0) {
+      extracted.insertAfter(afterListBelow)
+    }
+
+    this.#updateKeyAfterUnwrap(oldKey, extracted.getKey())
+  }
+
+  // Menu-driven "Remove Quote" and "Remove Bullet"/"Remove Numbered" actions
+  // both land here. The two entry points show different labels for
+  // discoverability (a user who sees a blockquote bar expects Remove Quote,
+  // a user who sees a bullet expects Remove Bullet), but both strip the
+  // full wrapper chain — any combination of blockquotes and list items —
+  // until the content lives at root.
+  #extractContentToRoot() {
+    const scrollY = window.scrollY
+    this.#selectionHistory.push()
+    this.editor.update(() => {
+      // Multi-selection: eject each selected list item to root in
+      // document order. Items already at root or in non-list wrappers
+      // are silently skipped — the user's intent is "remove bullet/
+      // numbered from anything that has one, leave the rest alone".
+      // Snapshotting keys before the loop is critical: each
+      // #splitAndExtractToRoot mutates the tree (splits parent lists,
+      // re-parents trailing siblings into new lists), but the key of a
+      // given LI survives the move, so $getNodeByKey resolves to the
+      // node in its new home on the next iteration.
+      const keys = this.#selectedBlockKeys.size > 0
+        ? [ ...this.#selectedBlockKeys ]
+        : (this.#focusKey ? [ this.#focusKey ] : [])
+
+      for (const key of keys) {
+        // Peel one wrapper layer at a time, top-down (per item). A
+        // quote-wrapping-an-LI is rare but legitimate: peel quote
+        // first, then peel list. Per-item guard keeps it bounded.
+        let guard = 5
+        let currentKey = key
+        while (guard-- > 0) {
+          const node = $getNodeByKey(currentKey)
+          if (!node) break
+          const parent = node.getParent()
+          if (!parent) break
+
+          if ($isQuoteNode(node)) {
+            const before = currentKey
+            this.#unwrapQuoteIfWrappingNonText(node)
+            // #focusKey gets re-pointed if the unwrap promoted a child;
+            // for multi-selection per-item peeling, follow the focus.
+            if (this.#focusKey !== before) currentKey = this.#focusKey
+            else break
+            continue
+          }
+
+          if ($isListItemNode(node)) {
+            const before = currentKey
+            this.#splitAndExtractToRoot(node)
+            // The LI is gone and its content now sits at root — but that
+            // content can itself be a wrapper. An LI holding a blockquote
+            // leaves <blockquote> behind at root, and "Remove Bullet" is
+            // the only unwrap button the menu offers when both wrappers are
+            // present, so stopping here strands the quote. Follow the
+            // extracted node and let the loop peel whatever remains.
+            if (this.#focusKey && this.#focusKey !== before) {
+              currentKey = this.#focusKey
+              continue
+            }
+            break
+          }
+
+          // Node isn't a wrapper itself. Nothing more to peel.
+          break
+        }
+      }
+    }, { tag: HISTORY_PUSH_TAG })
+    this.#syncAndRefocus()
+    // Lexical's selection restoration after the update calls
+    // scrollIntoViewIfNeeded; restore the pre-update scroll position in a
+    // microtask so the page doesn't jump to wherever the restored
+    // selection lands.
+    queueMicrotask(() => window.scrollTo(window.scrollX, scrollY))
   }
 
   // Unwrap a blockquote that contains a single non-text block (decorator,

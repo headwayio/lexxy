@@ -2042,3 +2042,165 @@ action-text-attachment[content-type^="application/vnd.actiontext"] {
     z-index: 1;
   }
 }
+
+/* Block actions menu (Cmd+/) ------------------------------------------------ */
+
+lexxy-block-actions {
+  position: fixed;
+  z-index: 10000;
+  outline: none;
+  font-family: var(--lexxy-font-sans, system-ui, sans-serif);
+  font-size: 14px;
+}
+
+lexxy-block-actions[data-selection-menu] {
+  inset: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  background: transparent;
+}
+
+.lexxy-block-actions__panel {
+  box-sizing: border-box;
+  background: var(--lexxy-color-surface, var(--lexxy-color-canvas, #fff));
+  border: 1px solid var(--lexxy-color-ink-lighter, #e5e7eb);
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.08);
+  padding: 4px;
+  min-width: 200px;
+  /* Leave the same 8px per edge as the menu positioning code. */
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+}
+
+.lexxy-block-actions__flyout {
+  position: absolute;
+  left: calc(100% - 4px);
+  z-index: 1;
+}
+
+lexxy-block-actions[hidden] {
+  display: none;
+}
+
+.lexxy-block-actions__divider {
+  height: 1px;
+  background: var(--lexxy-color-ink-lightest, #e5e7eb);
+  margin: 4px 0;
+}
+
+.lexxy-block-actions__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lexxy-color-ink, #1f2937);
+  font-size: 14px;
+  line-height: 1.4;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+
+/* display: flex on the base rule overrides the browser's default
+   [hidden] { display: none }; restore it for contextual items like
+   Remove Quote that hide/show based on the focused block. */
+.lexxy-block-actions__item[hidden] {
+  display: none;
+}
+
+/* Block actions menu: pointer cursor on all items */
+lexxy-block-actions:not([hidden]),
+lexxy-block-actions:not([hidden]) * {
+  cursor: pointer;
+}
+
+/* Keyboard mode: hide cursor and disable pointer events on menu items.
+   Programmatic .click() from Enter key still works. */
+lexxy-block-actions:not(.lexxy-block-actions--mouse-active),
+lexxy-block-actions:not(.lexxy-block-actions--mouse-active) * {
+  cursor: none;
+  pointer-events: none;
+}
+
+/* Keyboard mode: hide cursor on the editor too (bleeds through
+   pointer-events: none on the menu). Toggled by JS via class. */
+lexxy-editor.lexxy-editor--keyboard-menu,
+lexxy-editor.lexxy-editor--keyboard-menu * {
+  cursor: none;
+}
+
+.lexxy-block-actions__item--focused {
+  background: var(--lexxy-color-ink-lightest, #f3f4f6);
+}
+
+.lexxy-block-actions__item[disabled] {
+  color: var(--lexxy-color-text-subtle, #9ca3af);
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.lexxy-block-actions__item[disabled]:hover {
+  background: transparent;
+}
+
+.lexxy-block-actions__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.lexxy-block-actions__icon svg {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+}
+
+.lexxy-block-actions__label {
+  flex: 1;
+}
+
+.lexxy-block-actions__chevron {
+  color: var(--lexxy-color-text-subtle, #6b7280);
+  font-size: 16px;
+}
+
+.lexxy-block-actions__shortcut {
+  color: var(--lexxy-color-text-subtle, #6b7280);
+  font-size: 12px;
+}
+
+.lexxy-block-actions__flyout[hidden] {
+  display: none;
+}
+
+.lexxy-block-actions__color-label {
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  color: var(--lexxy-color-text-subtle, #6b7280);
+  padding: 8px 10px 2px;
+  letter-spacing: 0.05em;
+}
+
+.lexxy-block-actions__color-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  border: 1px solid var(--lexxy-color-ink-lightest, #e5e7eb);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
