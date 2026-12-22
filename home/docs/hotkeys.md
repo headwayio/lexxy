@@ -32,6 +32,9 @@ These shortcuts work while editing text:
 | `Ctrl+I` | Toggle italic. |
 | `Ctrl+U` | Toggle underline. |
 | `Ctrl+K` | Open the link dialog. |
+| `Ctrl+/` | Open Text formatting for selected text. In block selection mode, open block actions. |
+| `Ctrl+Alt+H` | Open Color highlight. Use the arrow keys to choose a color and `Enter` to apply it. |
+| `Ctrl+Shift+H` | Apply the last color again with block editing enabled. |
 | `Ctrl+Z` | Undo. |
 | `Ctrl+Shift+Z` | Redo. `Ctrl+Y` also works on Windows and Linux. |
 
