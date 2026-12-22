@@ -24,6 +24,7 @@ import Selection from "../editor/selection"
 import { createElement, dispatch, generateDomId, parseHtml, stripTrailingCodeBlockNewlines, trimLinkAddresses } from "../helpers/html_helper"
 import { isAttachmentSpacerTextNode, isEditorFocused } from "../helpers/lexical_helper"
 import { ListenerBin, registerEventListener } from "../helpers/listener_helper"
+import { syncWrapperMarkers } from "../editor/list_wrapper_markers"
 import LexicalToolbar from "./toolbar"
 import HeadingDropdown from "./dropdown/heading"
 import AriaAttributes from "../editor/aria_attributes"
@@ -645,6 +646,7 @@ export class LexicalEditorElement extends HTMLElement {
       this.#setInternalFormValue(this.value)
       this.#toggleEmptyStatus()
       this.#requestValidityRefresh()
+      if (dirtyElements.size && this.hasAttribute("data-block-editing")) syncWrapperMarkers(this.editorContentElement)
       this.dispatchAttributesChange(editorState)
     }))
   }

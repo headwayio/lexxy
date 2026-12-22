@@ -5,8 +5,10 @@ import {
   $getNodeByKey,
   $getRoot,
   $getSelection,
+  $isDecoratorNode,
   $isElementNode,
   $isNodeSelection,
+  $isParagraphNode,
   $isRangeSelection,
   $isTextNode,
   $parseSerializedNode,
@@ -17,15 +19,23 @@ import {
   FORMAT_TEXT_COMMAND,
   HISTORY_MERGE_TAG,
   HISTORY_PUSH_TAG,
-  KEY_ESCAPE_COMMAND
+  INDENT_CONTENT_COMMAND,
+  KEY_ENTER_COMMAND,
+  KEY_ESCAPE_COMMAND,
+  KEY_TAB_COMMAND,
+  OUTDENT_CONTENT_COMMAND
 } from "lexical"
-import { $isListItemNode, $isListNode } from "@lexical/list"
+import { $createListItemNode, $createListNode, $isListItemNode, $isListNode } from "@lexical/list"
 import { $isCodeNode } from "@lexical/code"
 import { $isQuoteNode } from "@lexical/rich-text"
 import { REMOVE_HIGHLIGHT_COMMAND, TOGGLE_HIGHLIGHT_COMMAND } from "./highlight_extension"
 import { getCSSFromStyleObject, getStyleObjectFromCSS } from "@lexical/selection"
+import { hasHighlightStyles } from "../helpers/format_helper"
+import { getListItemNode } from "../helpers/lexical_helper"
 import { $isStructuralWrapper, BLOCK_FOCUSED_CLASS, BLOCK_SELECTED_CLASS, BLOCK_SELECTION_ACTIVE_CLASS, NESTED_LISTITEM_CLASS, getNodeKeyFromElement } from "../editor/block_helpers"
+import { extractHighlightFromCSS, mergeHighlightIntoCSS, removeHighlightFromCSS } from "../editor/block_selection/highlight_css"
 import { SelectionHistory } from "../editor/block_selection/selection_history"
+import { WrappedOriginTracker } from "../editor/block_selection/wrapped_origin"
 import { registerBulletMarkerColorSync } from "../editor/block_selection/bullet_color_sync"
 import { $generateNodesFromDOM } from "@lexical/html"
 import { parseHtml } from "../helpers/html_helper"
@@ -37,7 +47,17 @@ export class BlockSelectionExtension extends LexxyExtension {
   #anchorKey = null
   #focusKey = null
   #savedHighlightStyles = new Map() // nodeKey → original style string (before parent color was applied)
+  // Keys of paragraph/heading nodes that were unwrapped from a movement-
+  // wrapped LI when the group entered a blockquote. Tracked so that when
+  // the same items move back out of the quote into a list, they re-wrap as
+  // movement-tracked LIs (preserving the round-trip exit-to-root behavior).
+  #unwrappedFromMovementKeys = new Set()
   #cleanupFns = []
+  // Tracks list items wrapping a non-paragraph block. User-wrapped vs
+  // movement-wrapped origin governs exit/unwrap semantics — see
+  // WrappedOriginTracker. Lazy-initialized in connectedCallback since the
+  // tracker needs the editor reference.
+  #wrappedOrigins = null
   // Keys of blocks that were released from a movement-wrapped list-item
   // during the current block-select session (e.g. a code block auto-
   // unwrapped when a mixed-containment group exited a list). The mixed-
@@ -45,6 +65,14 @@ export class BlockSelectionExtension extends LexxyExtension {
   // subsequent press in the same direction would toggle wrap/exit and the
   // group could never escape the list. Cleared when the selection resets.
   #movementUnwrappedKeys = new Set()
+  // Resolution records queued during an editor.update for keys whose final
+  // post-transform value can't be known inside the callback. Each entry is
+  // { stableInnerKey, tentativeOuterKey }: when Lexical's extension-class
+  // replacement swaps the outer node (e.g. ListItemNode → EarlyEscapeListItemNode),
+  // tentativeOuterKey is invalidated post-commit. #resolvePendingKeys walks
+  // up from the (stable) inner node after the update to find the real outer
+  // key and rewrites selection/anchor/focus/wrappedOrigins accordingly.
+  #pendingKeyResolutions = []
   #deleteNeighbors = null // { next, prev } keys after a delete, for arrow key navigation
   #selectionHistory = new SelectionHistory({
     snapshot: () => this.#snapshotSelectionState(),
@@ -77,6 +105,7 @@ export class BlockSelectionExtension extends LexxyExtension {
 
   initializeEditor() {
     this.editorElement.toggleAttribute("data-block-editing", true)
+    this.#wrappedOrigins = new WrappedOriginTracker(this.editor)
 
     // Node transforms must be active before initial content load so that
     // bullet marker colors sync when HTML with highlighted list items is set.
@@ -122,6 +151,10 @@ export class BlockSelectionExtension extends LexxyExtension {
     this.#registerEscapeHandler()
     this.#registerClickHandler()
     this.#registerDirectKeydownHandler()
+    this.#registerWrappedBlockIndentHandler()
+    this.#registerEnterOnWrappedBlock()
+    this.#registerHighlightClearOnEnter()
+    this.#registerHighlightPropagation()
     this.#registerBlockSelectFormatHandler()
     this.#cleanupFns.push(...this.#selectionHistory.register(this.editor))
   }
@@ -655,6 +688,19 @@ export class BlockSelectionExtension extends LexxyExtension {
     return resolved
   }
 
+  // A list is "truly root-level" for group-movement purposes when it's not
+  // wrapped in any container (list-item nesting OR a Quote). Pre-existing
+  // code used the weaker check `!isListItemNode(list.getParent())`, which
+  // treats a list-inside-a-quote as "root" — wrong for the Notion-style
+  // quote-as-container model, where a list inside a quote should behave
+  // like a nested list (promote to the quote level, then exit at the
+  // quote boundary).
+  #isListRootLevel(list) {
+    if (!list || !$isListNode(list)) return false
+    const parent = list.getParent()
+    return !!parent && !$isListItemNode(parent) && !$isQuoteNode(parent)
+  }
+
   // Block keys suitable for arrow-key navigation — excludes ListNode
   // containers and hidden elements (provisional paragraphs) since they
   // aren't visually selectable.
@@ -832,7 +878,9 @@ export class BlockSelectionExtension extends LexxyExtension {
       case "ArrowUp": {
         event.preventDefault()
         event.stopPropagation()
-        if (!this.#focusKey && this.#deleteNeighbors) {
+        if ((event.metaKey || event.ctrlKey) && event.shiftKey) {
+          this.#moveSelectedBlocks("up")
+        } else if (!this.#focusKey && this.#deleteNeighbors) {
           // After a delete with no selection, pick the block above the deletion
           const key = this.#deleteNeighbors.prev || this.#deleteNeighbors.next
           if (key) this.#selectBlock(key)
@@ -880,7 +928,9 @@ export class BlockSelectionExtension extends LexxyExtension {
       case "ArrowDown": {
         event.preventDefault()
         event.stopPropagation()
-        if (!this.#focusKey && this.#deleteNeighbors) {
+        if ((event.metaKey || event.ctrlKey) && event.shiftKey) {
+          this.#moveSelectedBlocks("down")
+        } else if (!this.#focusKey && this.#deleteNeighbors) {
           // After a delete with no selection, pick the block below the deletion
           const key = this.#deleteNeighbors.next || this.#deleteNeighbors.prev
           if (key) this.#selectBlock(key)
@@ -946,6 +996,12 @@ export class BlockSelectionExtension extends LexxyExtension {
         event.preventDefault()
         event.stopPropagation()
         this.#handleDelete()
+        break
+
+      case "Tab":
+        event.preventDefault()
+        event.stopPropagation()
+        this.#handleIndentOutdent(event.shiftKey)
         break
 
       case "d":
@@ -1704,6 +1760,400 @@ export class BlockSelectionExtension extends LexxyExtension {
     })
   }
 
+  #handleIndentOutdent(outdent) {
+    this.#selectionHistory.push()
+    this.editor.update(() => {
+      // Filter to root keys only (parents, not their auto-selected children)
+      const rootKeys = this.#filterToRootKeys([ ...this.#selectedBlockKeys ])
+
+      // Shift+Tab on a blockquote that wraps a single non-text block
+      // (decorator, HR, attachment, code, table) unwraps the content out of
+      // the blockquote. No analogous "indent" shape exists for quotes, so
+      // this only runs on outdent.
+      if (outdent) {
+        for (const key of rootKeys) {
+          const node = $getNodeByKey(key)
+          if (!node || !$isQuoteNode(node)) continue
+          this.#unwrapQuoteIfWrappingNonText(node)
+        }
+      }
+
+      const listItemKeys = rootKeys.filter(key => {
+        const node = $getNodeByKey(key)
+        return node && $isListItemNode(node)
+      })
+      if (listItemKeys.length === 0) return
+
+      // Process each item: use wrapped-block indent for non-text blocks,
+      // Lexical's standard indent for regular list items.
+      // Wrapped items that can't outdent further are collected for group exit
+      // (same code path as Cmd+Shift+Up).
+      const exitGroup = []
+
+      for (const key of listItemKeys) {
+        const node = $getNodeByKey(key)
+        if (!node) continue
+
+        const children = node.getChildren()
+        const isWrapped = children.some(c =>
+          ($isElementNode(c) || $isDecoratorNode(c))
+          && !$isListNode(c) && !$isParagraphNode(c)
+        )
+        const hasChildren = !!this.#getOwnStructuralWrapper(node)
+
+        if (isWrapped || hasChildren) {
+          // Wrapped blocks or items with children — use our indent/outdent
+          // which carries the structural wrapper with the node
+          if (outdent) {
+            const didOutdent = this.#outdentWrappedBlock(node)
+            if (!didOutdent && isWrapped) {
+              // At root-level list — collect for in-place extraction
+              const wrapper = this.#getOwnStructuralWrapper(node)
+              exitGroup.push({ node, wrapper })
+            } else if (!didOutdent && hasChildren) {
+              // Can't outdent further but has children — flatten one level.
+              // Promotes all children from the structural wrapper to be
+              // siblings of the parent, one nesting level at a time.
+              this.#flattenChildrenOneLevel(node)
+            }
+          } else {
+            this.#indentWrappedBlock(node)
+          }
+        } else {
+          // Simple list item — use Lexical's built-in indent/outdent
+          node.selectStart()
+          this.editor.dispatchCommand(
+            outdent ? OUTDENT_CONTENT_COMMAND : INDENT_CONTENT_COMMAND
+          )
+          // After indent, inherit parent highlight color. Re-fetch the node
+          // since indent may have changed internal state.
+          if (!outdent) {
+            const movedNode = $getNodeByKey(key)
+            if (movedNode && $isListItemNode(movedNode)) {
+              this.#inheritParentHighlight(movedNode)
+            }
+          }
+        }
+      }
+
+      // Extract wrapped items in place, splitting lists as needed.
+      // Regular bullets stay in list segments that form naturally
+      // from the splits, preserving document order.
+      if (exitGroup.length > 0) {
+        this.#extractWrappedItemsInPlace(exitGroup)
+      }
+
+      $setSelection(null)
+    })
+
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        // After outdent, the block may have adopted new children (siblings that
+        // became nested under it). Re-collect children for all selected root keys
+        // so the selection includes the full subtree.
+        if (outdent) {
+          this.editor.getEditorState().read(() => {
+            const rootKeys = this.#filterToRootKeys([ ...this.#selectedBlockKeys ])
+            for (const key of rootKeys) {
+              const node = $getNodeByKey(key)
+              if (node && $isListItemNode(node)) {
+                this.#collectChildKeys(node, this.#selectedBlockKeys)
+              }
+            }
+          })
+        }
+
+        this.#syncSelectionClasses()
+      })
+    })
+  }
+
+  // -- Block movement ---------------------------------------------------------
+  //
+  // Movement follows a depth-first traversal of the tree. Each "move"
+  // shifts the node one step in the DFS order:
+  //
+  // Move UP:
+  //   1. Has previous sibling? → Nest under it as its last child
+  //   2. No previous sibling? → Promote: become sibling before parent
+  //
+  // Move DOWN:
+  //   1. Has next sibling? → Nest under it as its first child
+  //   2. No next sibling? → Promote: become sibling after parent
+  //
+  // This naturally creates the alternating nest/promote pattern:
+  //   nest under prev → promote above prev → nest under prev-prev → ...
+
+  #moveSelectedBlocks(direction) {
+    const selectedKeys = [ ...this.#selectedBlockKeys ]
+    if (selectedKeys.length === 0) return
+
+    // Suppress hover-driven handle positioning during the move to prevent
+    // stale layout measurements from racing with our double-rAF sync.
+
+    // Use filterToRootKeys so the group moves as a unit (children travel
+    // with their root via structural wrappers). After the move, flatten
+    // selected children to be siblings of their root key.
+    const rootKeys = this.#filterToRootKeys(selectedKeys)
+    const allKeys = this.#getDocumentOrderBlockKeys()
+    const keyIdx = new Map(allKeys.map((k, i) => [ k, i ]))
+    rootKeys.sort((a, b) => keyIdx.get(a) - keyIdx.get(b))
+
+    this.#selectionHistory.push()
+    this.#pendingKeyResolutions = []
+    this.editor.update(() => {
+      if (rootKeys.length === 1) {
+        // Single root key: use existing single-item logic
+        this.#moveSingleBlock(rootKeys[0], direction)
+      } else {
+        // Multiple items: move as an atomic group
+        this.#moveGroupAtomically(rootKeys, direction)
+      }
+
+      // Re-sync wrapped keys with current selection after all moves.
+      // Lexical's copy-on-write may have changed keys during the update.
+      try { this.#wrappedOrigins.resync(this.#selectedBlockKeys) } catch (_) { /* nodes may have been removed */ }
+
+    }, { tag: HISTORY_PUSH_TAG })
+    // After commit, resolve any tentative outer keys to their post-transform
+    // real keys. Without this, a second Cmd+Shift+Up/Down on the same element
+    // freezes because #filterToRootKeys can't find the stale key.
+    this.#resolvePendingKeys()
+
+    // After the update completes and Lexical reconciles, apply highlight
+    // inheritance. Done outside the update to ensure final positions are settled.
+    setTimeout(() => {
+      try {
+        this.editor.update(() => {
+          for (const key of rootKeys) {
+            const node = $getNodeByKey(key)
+            if (node && node.getParent() && $isListItemNode(node)) {
+              this.#applyOrRestoreParentHighlight(node)
+            }
+          }
+        })
+      } catch (_) { /* nodes may have been unwrapped/removed */ }
+    }, 0)
+
+    requestAnimationFrame(() => {
+      this.#syncSelectionClasses()
+      this.#wrappedOrigins.syncDOMAttributes()
+      // Double-RAF: first waits for Lexical's DOM reconciliation,
+      // second ensures layout is computed before positioning
+      requestAnimationFrame(() => {
+        this.#scrollFocusedBlockIntoView()
+      })
+    })
+  }
+
+  // Returns the shared enclosing QuoteNode if every group item is inside
+  // the same quote (and at least one item is NOT itself the quote). Used
+  // to detect the "mixed-parent group trapped inside a quote" case so we
+  // can exit the whole group out of the quote instead of shuffling its
+  // items around internally.
+  #commonQuoteAncestor(group) {
+    let commonKey = null
+    for (const { node } of group) {
+      let ancestorKey = null
+      for (let p = node.getParent(); p; p = p.getParent()) {
+        if ($isQuoteNode(p)) { ancestorKey = p.getKey(); break }
+      }
+      if (!ancestorKey) return null
+      if (commonKey === null) commonKey = ancestorKey
+      else if (commonKey !== ancestorKey) return null
+    }
+    return commonKey ? $getNodeByKey(commonKey) : null
+  }
+
+  // Exit a mixed-parent group from its enclosing Quote. Places each group
+  // item (in document order) just before/after the quote at the quote's
+  // container level. Items that were in a list inside the quote get
+  // extracted first (their list stays inside the quote with the remaining
+  // items; the extracted LIs become their own list outside). Non-list
+  // items (paragraphs, headings, …) just move out directly.
+  #exitMixedGroupFromQuote(group, quote, direction) {
+    const isUp = direction === "up"
+    const quoteParent = quote.getParent()
+    if (!quoteParent) return
+
+    // Sort by document order to preserve relative positions on exit.
+    const docOrder = this.#getDocumentOrderBlockKeys()
+    const idx = new Map(docOrder.map((k, i) => [ k, i ]))
+    const ordered = [ ...group ].sort((a, b) => (idx.get(a.node.getKey()) ?? 0) - (idx.get(b.node.getKey()) ?? 0))
+
+    // Group LIs by their parent list so we can exit list items while
+    // keeping the quote's list intact for unselected siblings.
+    const liByList = new Map()
+    for (const entry of ordered) {
+      if ($isListItemNode(entry.node)) {
+        const list = entry.node.getParent()
+        if ($isListNode(list)) {
+          if (!liByList.has(list)) liByList.set(list, [])
+          liByList.get(list).push(entry)
+        }
+      }
+    }
+
+    // Extract LIs into new lists (one per source list) and replace each
+    // LI in the ordered sequence with a reference to the new list. Only
+    // the FIRST LI of each source list is kept in `ordered` — it now
+    // represents the whole extracted list.
+    const listRemap = new Map() // sourceList -> extractedList
+    const replacedLiKeys = new Set()
+    for (const [ sourceList, entries ] of liByList) {
+      const extracted = $createListNode(sourceList.getListType())
+      for (const e of entries) {
+        e.node.remove()
+        extracted.append(e.node)
+        replacedLiKeys.add(e.node.getKey())
+      }
+      listRemap.set(sourceList, extracted)
+    }
+
+    // Build the exit sequence: replace the first LI of each source list
+    // with the extracted list node, drop subsequent LIs from that list.
+    const exitSequence = []
+    const seenListRemaps = new Set()
+    for (const entry of ordered) {
+      if ($isListItemNode(entry.node)) {
+        // This node was removed and placed into an extracted list above;
+        // emit the extracted list once, at the first occurrence.
+        const list = entry.node.getParent()
+        if (list && listRemap.has(list) && !seenListRemaps.has(list)) {
+          exitSequence.push({ node: listRemap.get(list), wrapper: null })
+          seenListRemaps.add(list)
+        }
+      } else {
+        entry.node.remove()
+        exitSequence.push(entry)
+      }
+    }
+    // Account for lists whose parent was already removed from the tree by
+    // Lexical's auto-cleanup (source list now orphaned) — emit them too.
+    for (const [ sourceList, extracted ] of listRemap) {
+      if (!seenListRemaps.has(sourceList)) {
+        exitSequence.push({ node: extracted, wrapper: null })
+      }
+    }
+
+    // Insert all exit items as siblings of the quote, in document order.
+    if (isUp) {
+      for (const { node } of exitSequence) {
+        quote.insertBefore(node)
+      }
+    } else {
+      let after = quote
+      for (const { node } of exitSequence) {
+        after.insertAfter(node)
+        after = node
+      }
+    }
+
+    // Clean up any now-empty source lists inside the quote.
+    for (const sourceList of liByList.keys()) {
+      this.#cleanupEmptyList(sourceList)
+    }
+    // If the quote itself is now empty, remove it.
+    if (quote.getChildrenSize() === 0) quote.remove()
+  }
+
+  // Mutate `group` in place: if all LIs of a list appear in the group AND
+  // that list's parent matches another group member's parent (the two are
+  // siblings at the same container level), replace the LIs with the list
+  // itself as a single atomic group member. Keeps group order stable by
+  // document position — the list slots in at its own position within the
+  // shared parent's children.
+  #collapseFullySelectedListsInGroup(group, selectedKeys) {
+    const selectedSet = new Set(selectedKeys)
+    // Bucket LIs by their parent list
+    const byList = new Map()
+    for (const entry of group) {
+      const parent = entry.node.getParent()
+      if ($isListItemNode(entry.node) && $isListNode(parent)) {
+        if (!byList.has(parent)) byList.set(parent, [])
+        byList.get(parent).push(entry)
+      }
+    }
+    // Set of container-level parents (non-list) already represented in the
+    // group — these are quote/root containers that could host a list as a
+    // peer member.
+    const containerParents = new Set(
+      group
+        .filter(g => !$isListNode(g.node.getParent()))
+        .map(g => g.node.getParent())
+        .filter(Boolean)
+    )
+    let mutated = false
+    for (const [ list, entries ] of byList) {
+      const listParent = list.getParent()
+      if (!listParent || !containerParents.has(listParent)) continue
+      const realChildren = list.getChildren().filter(c => $isListItemNode(c) && !$isStructuralWrapper(c))
+      const allSelected = realChildren.every(c => selectedSet.has(c.getKey()))
+      if (!allSelected) continue
+      // Remove the LI entries from group, insert the list at the position
+      // of the first removed entry.
+      const firstIdx = group.indexOf(entries[0])
+      for (const e of entries) {
+        const idx = group.indexOf(e)
+        if (idx >= 0) group.splice(idx, 1)
+      }
+      group.splice(Math.min(firstIdx, group.length), 0, { node: list, wrapper: null })
+      mutated = true
+    }
+    if (mutated) {
+      // Re-sort group by document order to keep downstream walks stable.
+      const docOrder = this.#getDocumentOrderBlockKeys()
+      const idx = new Map(docOrder.map((k, i) => [ k, i ]))
+      group.sort((a, b) => (idx.get(a.node.getKey()) ?? 0) - (idx.get(b.node.getKey()) ?? 0))
+    }
+  }
+
+  // Resolve tentative outer-node keys queued during an editor.update. When
+  // Lexical's extension-class replacement swaps a newly-created node (e.g.
+  // a ListItemNode becoming an EarlyEscapeListItemNode during commit), the
+  // key we captured inside the update no longer maps to a live node. We
+  // walk up from the (stable) inner child's key to find the current outer
+  // LI and rewrite any selection/anchor/focus/wrappedOrigins entries that
+  // still point at the dead tentative key.
+  #resolvePendingKeys() {
+    if (this.#pendingKeyResolutions.length === 0) return
+    const pending = this.#pendingKeyResolutions
+    this.#pendingKeyResolutions = []
+
+    this.editor.getEditorState().read(() => {
+      for (const { stableInnerKey, tentativeOuterKey } of pending) {
+        // If the tentative key still resolves, no rewrite needed.
+        if ($getNodeByKey(tentativeOuterKey)) continue
+
+        const inner = $getNodeByKey(stableInnerKey)
+        if (!inner) continue
+        const outer = inner.getParent()
+        if (!outer || !$isListItemNode(outer)) continue
+
+        const realKey = outer.getKey()
+        if (realKey === tentativeOuterKey) continue
+
+        if (this.#selectedBlockKeys.has(tentativeOuterKey)) {
+          this.#selectedBlockKeys.delete(tentativeOuterKey)
+          this.#selectedBlockKeys.add(realKey)
+        }
+        if (this.#anchorKey === tentativeOuterKey) this.#anchorKey = realKey
+        if (this.#focusKey === tentativeOuterKey) this.#focusKey = realKey
+        // Transfer wrappedOrigins membership too. Without this, a freshly
+        // wrapped listItem's movement-tracking key is dropped by the resync
+        // below, and isUser() falls through to "treat as user-wrapped" — so
+        // a transient pass-through (table moving across a list) never
+        // unwraps on exit.
+        this.#wrappedOrigins.replaceKey(tentativeOuterKey, realKey)
+      }
+
+      // Rebuild wrappedOrigins so its internal key sets match the live tree
+      // (dead tentative keys out, real keys in via DOM-attribute recovery on
+      // the next syncDOMAttributes pass).
+      try { this.#wrappedOrigins.resync(this.#selectedBlockKeys) } catch (_) { /* nodes may have been removed */ }
+    })
+  }
+
   #filterToRootKeys(selectedKeys) {
     const keySet = new Set(selectedKeys)
     const rootKeys = []
@@ -1735,6 +2185,19 @@ export class BlockSelectionExtension extends LexxyExtension {
     })
 
     return rootKeys
+  }
+
+  #scrollFocusedBlockIntoView() {
+    if (!this.#focusKey) return
+    const el = this.editor.getElementByKey(this.#focusKey)
+    if (!el) return
+    const margin = 150
+    const rect = el.getBoundingClientRect()
+    if (rect.top < margin) {
+      window.scrollBy({ top: rect.top - margin, behavior: "smooth" })
+    } else if (rect.bottom > window.innerHeight - margin) {
+      window.scrollBy({ top: rect.bottom - window.innerHeight + margin, behavior: "smooth" })
+    }
   }
 
   // When a parent item has selected children, set a CSS variable on the parent
@@ -2067,6 +2530,1327 @@ export class BlockSelectionExtension extends LexxyExtension {
     }
   }
 
+  // Move a group of items as a single atomic unit. Detaches all items,
+  // finds the target position, and re-inserts them together. This prevents
+  // reordering that happens when processing items individually.
+  #moveGroupAtomically(rootKeys, direction) {
+    const isUp = direction === "up"
+
+    // 1. Collect all nodes with their structural wrappers, in document order
+    const group = [] // [{ node, wrapper }]
+    for (const key of rootKeys) {
+      const node = $getNodeByKey(key)
+      if (!node) continue
+      const wrapper = this.#getOwnStructuralWrapper(node)
+      group.push({ node, wrapper })
+    }
+    if (group.length === 0) return
+
+    // 1b. Detect groups that span multiple parents.
+    // Two cases: (a) root-level mixed group after list exit (standalone lists +
+    // standalone blocks), or (b) items at different nesting depths within the
+    // same list hierarchy.
+    if (group.length > 1) {
+      // Collapse fully-selected lists to their parent list node when the
+      // group mixes Quote-direct children (paragraphs, headings, …) with
+      // LIs of a list that sits alongside them. Treats the list as a
+      // single atomic member so the group shares a parent and the
+      // standard same-parent dispatch can handle the move. No-op when
+      // only some of a list's LIs are selected.
+      this.#collapseFullySelectedListsInGroup(group, rootKeys)
+
+      const firstParent = group[0].node.getParent()
+      const multiParent = group.some(g => !g.node.getParent()?.is(firstParent))
+
+      if (multiParent) {
+        // Bail if the group can't physically move in this direction. The
+        // normalize-and-move strategies below (canNormalize, Case (a)
+        // split, Case (b) depth normalize) all mutate the tree expecting
+        // the subsequent move to be useful. If no move is possible (e.g.
+        // the first group item is the document's first block for UP),
+        // those normalizations become silent document restructurings the
+        // user didn't ask for. Check once, upfront.
+        //
+        // "Can move" here: the edge item OR any of its ancestors has a
+        // sibling in the requested direction. This catches both
+        // within-list moves (LI has a sibling LI) and cross-container
+        // moves (the list/wrapper has a sibling at the root).
+        const docOrder = this.#getDocumentOrderBlockKeys()
+        const docIdx = new Map(docOrder.map((k, i) => [ k, i ]))
+        const ordered = [ ...group ].sort((a, b) => (docIdx.get(a.node.getKey()) ?? 0) - (docIdx.get(b.node.getKey()) ?? 0))
+        const edgeItem = isUp ? ordered[0].node : ordered[ordered.length - 1].node
+        let canMove = false
+        for (let n = edgeItem; n && n.getParent(); n = n.getParent()) {
+          const sib = isUp ? n.getPreviousSibling() : n.getNextSibling()
+          if (sib) { canMove = true; break }
+        }
+        if (!canMove && !this.#commonQuoteAncestor(group)) return
+
+        // Mixed-parent group entirely inside a single Quote — i.e. some
+        // items are LIs in the quote's list and others are direct quote
+        // children (paragraphs, headings). Normalizing within the quote
+        // would keep the items trapped at different levels; instead exit
+        // the whole group out of the quote as siblings of the quote, in
+        // document order. Preserves selection across the exit.
+        const commonQuote = this.#commonQuoteAncestor(group)
+        if (commonQuote) {
+          this.#exitMixedGroupFromQuote(group, commonQuote, direction)
+          return
+        }
+
+        // Mixed-containment normalization: if some group items are inside a
+        // root-level list and others are outside any list, the first move
+        // wraps all non-list items into that list (inserted adjacent to
+        // their list-member neighbors in document order) WITHOUT advancing
+        // positions. The newly-wrapped items are tracked as movement-
+        // wrapped so exiting the list in either direction auto-unwraps
+        // them. After wrapping, the group is same-parent and subsequent
+        // moves go through the standard same-list dispatch.
+        //
+        // Matches how single-item moves from root into an adjacent list
+        // work: the wrap/enter is its own atomic action.
+        if (this.#canNormalizeMixedGroupByWrapping(group)) {
+          this.#normalizeMixedGroupByWrapping(group)
+          return
+        }
+
+        // Check if any item is NOT inside a list (root-level mixed group).
+        // "Outside a list" means the parent isn't a ListNode AND isn't a
+        // Quote (a quote is a wrapper we handle elsewhere, not a root-level
+        // sibling of a list).
+        const anyOutsideList = group.some(g => {
+          const p = g.node.getParent()
+          return !$isListNode(p) && !$isQuoteNode(p)
+        })
+        // Check if any item is in a root-level standalone list.
+        const anyInRootList = group.some(g => this.#isListRootLevel(g.node.getParent()))
+
+        if (anyOutsideList || anyInRootList) {
+          // Case (a): root-level mixed group — resolve to root-level elements.
+          //
+          // If only SOME items of a root-level list are selected, first
+          // extract them into a new standalone list so unselected siblings
+          // don't get dragged along. Group list items by their parent list,
+          // and for each list with a partial selection, split off the
+          // selected items into a new sibling list in the same document
+          // position. Then resolve to the right root-level node.
+          const groupKeys = new Set(group.map(g => g.node.getKey()))
+          const listToItems = new Map() // rootList -> selected ListItemNodes
+          for (const { node } of group) {
+            if (!$isListItemNode(node)) continue
+            const parent = node.getParent()
+            if (this.#isListRootLevel(parent)) {
+              if (!listToItems.has(parent)) listToItems.set(parent, [])
+              listToItems.get(parent).push(node)
+            }
+          }
+
+          // Remap: for partially-selected lists, split off the selected items.
+          // Preserve document position: if the selected items sit at the
+          // FRONT of the list (first real child is selected), insert the
+          // splitList BEFORE the source list so the split-off items keep
+          // their original position relative to the list's surroundings.
+          // Otherwise (middle or back selection) insert AFTER. Without
+          // this, a front-of-list partial selection would silently jump
+          // past unselected trailing items during a no-op move attempt.
+          const listRemap = new Map() // originalList -> list to resolve to
+          for (const [ list, items ] of listToItems) {
+            const realChildren = list.getChildren().filter(c => $isListItemNode(c) && !$isStructuralWrapper(c))
+            const allSelected = realChildren.every(c => groupKeys.has(c.getKey()))
+            if (allSelected) {
+              listRemap.set(list, list)
+              continue
+            }
+            const selectedIsAtFront = realChildren[0] && groupKeys.has(realChildren[0].getKey())
+            const splitList = $createListNode(list.getListType())
+            for (const item of items) splitList.append(item)
+            if (selectedIsAtFront) list.insertBefore(splitList)
+            else list.insertAfter(splitList)
+            listRemap.set(list, splitList)
+          }
+
+          const resolved = []
+          const seen = new Set()
+          for (const { node } of group) {
+            let rootEl = node
+            if ($isListItemNode(node)) {
+              const parent = node.getParent()
+              if (this.#isListRootLevel(parent)) {
+                rootEl = listRemap.get(parent) || parent
+              }
+            }
+            const key = rootEl.getKey()
+            if (!seen.has(key)) {
+              seen.add(key)
+              resolved.push({ node: rootEl, wrapper: null })
+            }
+          }
+          this.#moveRootLevelGroup(resolved, group, direction)
+          return
+        }
+
+        // Case (b): items at different depths within a list hierarchy.
+        // Promote the deeper items to the shallowest parent level so the
+        // group unifies before moving horizontally.
+        this.#normalizeGroupDepth(group, direction)
+        return
+      }
+    }
+
+    // 2. Find the target: the sibling above/below the group
+    const edgeNode = isUp ? group[0].node : group[group.length - 1].node
+    const edgeWrapper = isUp ? null : group[group.length - 1].wrapper
+    const edgeEnd = edgeWrapper || edgeNode
+
+    let target = isUp ? edgeNode.getPreviousSibling() : edgeEnd.getNextSibling()
+    // An LI whose only content is a Quote (Notion-style quote-as-container
+    // nested inside an outer list): redirect the target to the Quote
+    // itself so the group enters the quote instead of hopping over the
+    // LI-wrapper to the LI beyond. `$isStructuralWrapper` is too narrow
+    // here — it only matches LIs whose children are all lists — so check
+    // directly for "LI with a single Quote child".
+    if (target && $isListItemNode(target) && target.getChildrenSize() === 1) {
+      const only = target.getFirstChild()
+      if ($isQuoteNode(only)) target = only
+    }
+    // Symmetric: when exiting-and-re-entering from inside the outer list,
+    // the Quote's own sibling LI (`listitem > ul`) structure from
+    // `exitGroupOutOfQuote` can appear as target. Same redirect applies
+    // so the next press re-enters the Quote cleanly.
+    // Skip structural wrappers that aren't part of the group (and don't
+    // contain a quote we could enter).
+    while (target && $isListItemNode(target) && $isStructuralWrapper(target)) {
+      target = isUp ? target.getPreviousSibling() : target.getNextSibling()
+    }
+    // Decorator nodes (HR, attachments, images): Lexical keeps empty separator
+    // paragraphs between adjacent decorators. Skip them to reach the real
+    // target, matching the single-item behavior in #moveTopLevelBlock.
+    if (target && group.some(({ node }) => $isDecoratorNode(node))) {
+      while (target && $isParagraphNode(target) && target.getTextContentSize() === 0) {
+        const beyond = isUp ? target.getPreviousSibling() : target.getNextSibling()
+        if (beyond) {
+          target = beyond
+        } else {
+          break
+        }
+      }
+    }
+
+    if (!target) {
+      // At list boundary — promote the group out.
+      const firstParent = group[0].node.getParent()
+      if ($isListNode(firstParent)) {
+        // When the group IS the entire list (all items are selected) and
+        // the list is at root level, move the list itself as a unit rather
+        // than exiting — exit would re-wrap items in a new standalone list,
+        // causing an infinite exit loop via Lexical's adjacent-list merge.
+        if (this.#isListRootLevel(firstParent) && this.#groupSpansEntireList(group, firstParent)) {
+          const neighbor = isUp ? firstParent.getPreviousSibling() : firstParent.getNextSibling()
+          if (neighbor) {
+            if ($isListNode(neighbor) && neighbor.getListType() === firstParent.getListType()) {
+              // Adjacent same-type list: enter it instead of swapping
+              this.#moveGroupIntoList(group, neighbor, direction)
+            } else if ($isQuoteNode(neighbor)) {
+              // Adjacent quote: enter it. Merges the whole list into the
+              // quote's edge list (or moves the list in as a new child if
+              // there's no matching list). Without this, an entire-list
+              // move would swap past the quote on top-entry (down from
+              // above), skipping the quote entirely — inconsistent with
+              // single-block and partial-group quote entry.
+              this.#enterGroupIntoQuote(group, firstParent, neighbor, direction)
+            } else {
+              // Swap list with the adjacent root-level element
+              firstParent.remove()
+              if (isUp) neighbor.insertBefore(firstParent)
+              else neighbor.insertAfter(firstParent)
+            }
+          }
+          // else: at document boundary — nothing to do
+          return
+        }
+        this.#moveGroupAtBoundary(group, direction)
+      } else if ($isQuoteNode(firstParent)) {
+        // Group is at the boundary of a blockquote (Notion-style container).
+        // If the quote sits inside an LI in a list, exiting straight to the
+        // LI level produces invalid Lexical structure (LI with both a list
+        // and non-list child) and the user gets stuck. Wrap the items in a
+        // new sibling list of the host LI's parent list instead — paragraphs
+        // and headings become bullets there. Movement-tracked items
+        // (paragraphs that originated from movement-wrapped LIs) carry that
+        // tracking forward via #wrappedOrigins so the next list-exit
+        // unwraps them back to root paragraphs.
+        const quoteHostLi = firstParent.getParent()
+        const quoteHostList = quoteHostLi && $isListItemNode(quoteHostLi)
+          ? quoteHostLi.getParent()
+          : null
+
+        if (quoteHostList && $isListNode(quoteHostList)) {
+          this.#exitGroupToHostList(group, firstParent, quoteHostLi, quoteHostList, direction)
+          return
+        }
+
+        // Otherwise: exit straight out of the quote at the quote's parent
+        // level (matches the original Notion-style container behavior).
+        for (let i = group.length - 1; i >= 0; i--) {
+          group[i].node.remove()
+        }
+        if (isUp) {
+          for (let i = 0; i < group.length; i++) {
+            firstParent.insertBefore(group[i].node)
+          }
+        } else {
+          let insertAfter = firstParent
+          for (let i = 0; i < group.length; i++) {
+            insertAfter.insertAfter(group[i].node)
+            insertAfter = group[i].node
+          }
+        }
+        return
+      }
+      // At document boundary (root level, no sibling) — nothing to do
+      return
+    }
+
+    // 3. Has a target sibling: dispatch based on context.
+    if (!$isListItemNode(target)) {
+      if ($isListNode(target)) {
+        // Root-level group entering a list
+        this.#moveGroupIntoList(group, target, direction)
+      } else if ($isQuoteNode(target)) {
+        // Root-level group entering a blockquote. Down → become first
+        // children; Up → become last children. For groups of LIs coming
+        // from a list sibling, merge into an adjacent same-type list
+        // inside the quote if one exists (so the quote doesn't accumulate
+        // adjacent same-type lists across round trips). Otherwise detach
+        // and place directly inside the quote.
+        const firstParent = group[0].node.getParent()
+        const allListItems = group.every(g => $isListItemNode(g.node))
+        if (allListItems && $isListNode(firstParent)) {
+          this.#enterGroupIntoQuote(group, firstParent, target, direction)
+        } else {
+          // Capture old keys BEFORE detaching. Lexical clones each node via
+          // getWritable() during remove()/append() — their __key may change
+          // during the move. The clone is what lands in the tree; the
+          // original instance still in #selectedBlockKeys would orphan its
+          // selection class. Sync via #rewriteGroupKeysAfterMove using
+          // node.getLatest(). DecoratorNodes (attachments) are especially
+          // sensitive because their isInline() flips when parent changes
+          // from root → quote, which can amplify the rendering churn.
+          const oldKeys = group.map(g => g.node.getKey())
+          for (let i = group.length - 1; i >= 0; i--) {
+            group[i].node.remove()
+          }
+          if (isUp) {
+            for (let i = 0; i < group.length; i++) target.append(group[i].node)
+          } else {
+            const firstChild = target.getFirstChild()
+            if (firstChild) {
+              for (let i = 0; i < group.length; i++) firstChild.insertBefore(group[i].node)
+            } else {
+              for (let i = 0; i < group.length; i++) target.append(group[i].node)
+            }
+          }
+          this.#rewriteGroupKeysAfterMove(group, oldKeys)
+        }
+      } else {
+        // Root-level swap with a non-list sibling
+        for (let i = group.length - 1; i >= 0; i--) {
+          group[i].node.remove()
+        }
+        if (isUp) {
+          for (let i = 0; i < group.length; i++) {
+            target.insertBefore(group[i].node)
+          }
+        } else {
+          let insertAfter = target
+          for (let i = 0; i < group.length; i++) {
+            insertAfter.insertAfter(group[i].node)
+            insertAfter = group[i].node
+          }
+        }
+      }
+      return
+    }
+
+    // Within-list movement: nest the group under the target sibling,
+    // matching single-item depth-first traversal behavior.
+    // DOWN → become first children of target's nested list
+    // UP → become last children of target's nested list
+    this.#nestGroupUnderSibling(group, target, direction)
+  }
+
+  // Can the group be normalized by wrapping non-list items into an adjacent
+  // root-level list? True when:
+  // - at least one group item is a child of a root-level list (no nesting)
+  // - at least one group item is at document root, outside any list
+  // - all list members share the same root list L
+  // - all outside items are siblings of L at document root
+  // Direction-agnostic: wrapping doesn't progress the group, so the same
+  // normalization runs for Cmd+Shift+Up and Cmd+Shift+Down.
+  #canNormalizeMixedGroupByWrapping(group) {
+    const listItems = []
+    const outsideItems = []
+    for (const g of group) {
+      const parent = g.node.getParent()
+      if (this.#isListRootLevel(parent)) {
+        listItems.push(g)
+      } else if (parent && !$isListNode(parent) && !$isListItemNode(parent) && !$isQuoteNode(parent)) {
+        outsideItems.push(g)
+      } else {
+        return false
+      }
+    }
+    if (listItems.length === 0 || outsideItems.length === 0) return false
+
+    const rootList = listItems[0].node.getParent()
+    if (!listItems.every(g => g.node.getParent()?.is(rootList))) return false
+
+    const rootParent = rootList.getParent()
+    if (!rootParent || !outsideItems.every(g => g.node.getParent()?.is(rootParent))) return false
+
+    // If any outside item was just released from a movement-wrap this
+    // session, skip normalize so the group can keep moving at root level.
+    // Without this the group would re-wrap on every press after an exit.
+    if (outsideItems.some(g => this.#movementUnwrappedKeys.has(g.node.getKey()))) return false
+
+    return true
+  }
+
+  // Wrap each outside item as a movement-tracked ListItemNode and splice it
+  // into the list alongside its list-member neighbors, preserving document
+  // order. This is the first-press "normalize" action: positions don't
+  // advance. A second press will find a same-parent group and go through
+  // the standard dispatch. Wrapped items are tracked as movement-wrapped
+  // so exiting the list in either direction auto-unwraps them.
+  #normalizeMixedGroupByWrapping(group) {
+    const listItems = []
+    const outsideItems = []
+    for (const g of group) {
+      if (this.#isListRootLevel(g.node.getParent())) listItems.push(g)
+      else outsideItems.push(g)
+    }
+    const firstListItem = listItems[0].node
+    const lastListItem = listItems[listItems.length - 1].node
+    const rootListIdx = firstListItem.getParent().getIndexWithinParent()
+
+    for (const { node: outNode } of outsideItems) {
+      const oldKey = outNode.getKey()
+      const wasBeforeList = outNode.getIndexWithinParent() < rootListIdx
+      const listItem = $createListItemNode()
+      outNode.remove()
+      listItem.append(outNode)
+      if (wasBeforeList) {
+        firstListItem.insertBefore(listItem)
+      } else {
+        lastListItem.insertAfter(listItem)
+      }
+      const newKey = listItem.getKey()
+      this.#wrappedOrigins.trackMovement(newKey)
+      if (this.#selectedBlockKeys.has(oldKey)) {
+        this.#selectedBlockKeys.delete(oldKey)
+        this.#selectedBlockKeys.add(newKey)
+      }
+      if (this.#focusKey === oldKey) this.#focusKey = newKey
+      if (this.#anchorKey === oldKey) this.#anchorKey = newKey
+    }
+  }
+
+  // Move a group of root-level elements (resolved from a mixed-parent group).
+  // Handles standalone lists, standalone blocks, and entering adjacent lists.
+  // `resolved` has root-level elements, `originalGroup` has the raw selected nodes.
+  #moveRootLevelGroup(resolved, originalGroup, direction) {
+    const isUp = direction === "up"
+    const edgeNode = isUp ? resolved[0].node : resolved[resolved.length - 1].node
+    let target = isUp ? edgeNode.getPreviousSibling() : edgeNode.getNextSibling()
+
+    // Skip empty separator paragraphs (Lexical's ProvisionalParagraphNode sits
+    // between adjacent decorators — figures, HRs, etc.). Without this, when the
+    // edge of the group is a decorator, the group moves past a single invisible
+    // separator each press and visually appears frozen. Matches the single-item
+    // skip in #moveTopLevelBlock and the same-parent group skip in
+    // #moveGroupAtomically (line ~2061).
+    while (target && $isParagraphNode(target) && target.getTextContentSize() === 0) {
+      const beyond = isUp ? target.getPreviousSibling() : target.getNextSibling()
+      if (!beyond) break
+      target = beyond
+    }
+
+    if (!target) return // at document boundary
+
+    // If target is a list, the group is entering a list
+    if ($isListNode(target)) {
+      this.#moveGroupIntoList(resolved, target, direction)
+      return
+    }
+
+    // Moving UP past a cursor separator paragraph: the element above the
+    // separator may be a list. Enter it instead of swapping, which would
+    // cause Lexical to merge the standalone list with the original list.
+    if (isUp && $isParagraphNode(target) && target.getTextContentSize() === 0) {
+      const above = target.getPreviousSibling()
+      if (above && $isListNode(above)) {
+        target.remove()
+        this.#moveGroupIntoList(resolved, above, direction)
+        return
+      }
+    }
+
+    // Simple root-level swap: move all elements past the target
+    for (let i = resolved.length - 1; i >= 0; i--) {
+      resolved[i].node.remove()
+    }
+    if (isUp) {
+      for (let i = 0; i < resolved.length; i++) {
+        target.insertBefore(resolved[i].node)
+      }
+    } else {
+      let insertAfter = target
+      for (let i = 0; i < resolved.length; i++) {
+        insertAfter.insertAfter(resolved[i].node)
+        insertAfter = resolved[i].node
+      }
+    }
+  }
+
+  // When a selected group spans multiple nesting depths within a list,
+  // promote the deeper items to the shallowest parent level. This unifies
+  // the group at one depth so the next keypress can move them together.
+  #normalizeGroupDepth(group, direction) {
+    // Find the shallowest (closest to root) parent list among all group items
+    let shallowest = null
+    let shallowestDepth = Infinity
+    for (const { node } of group) {
+      let depth = 0
+      let current = node.getParent()
+      while (current) {
+        if ($isListNode(current)) depth++
+        current = current.getParent()
+      }
+      if (depth < shallowestDepth) {
+        shallowestDepth = depth
+        shallowest = node.getParent()
+      }
+    }
+    if (!shallowest) return
+
+    // Collect items that are deeper than the shallowest and promote them
+    const deeper = []
+    for (const entry of group) {
+      if (!entry.node.getParent()?.is(shallowest)) {
+        deeper.push(entry)
+      }
+    }
+    if (deeper.length === 0) return
+
+    const currentList = deeper[0].node.getParent()
+    if ($isListNode(currentList)) {
+      this.#promoteGroupOneLevel(deeper, currentList, direction)
+    }
+  }
+
+  // Two-phase boundary crossing for group movement.
+  // When a selected group reaches the edge of its list (no more siblings in
+  // the move direction), this method handles crossing the boundary.
+  //
+  // Root-level exit: uses a cursor paragraph as a stable reference point,
+  // then processes each item individually (unwrapping wrapped blocks,
+  // wrapping regular items in standalone lists).
+  //
+  // Nested promotion: detaches all items and re-inserts them at the parent
+  // list level as a unit.
+  #moveGroupAtBoundary(group, direction) {
+    const currentList = group[0].node.getParent()
+    if (!$isListNode(currentList)) return
+
+    const listParent = currentList.getParent()
+
+    // List inside a quote: walk the group through the quote's other
+    // children first (paragraphs, headings, sibling lists). Only exit out
+    // of the quote when there's nothing left to swap with in the move
+    // direction. Otherwise the group would skip whatever sat between it
+    // and the quote's edge — the user expects each press to advance the
+    // group by one position.
+    if ($isQuoteNode(listParent)) {
+      const isUpQ = direction === "up"
+      const adjacentInQuote = isUpQ ? currentList.getPreviousSibling() : currentList.getNextSibling()
+      if (adjacentInQuote) {
+        this.#swapGroupPastSiblingInQuote(group, currentList, adjacentInQuote, direction)
+        return
+      }
+      this.#exitGroupOutOfQuote(group, currentList, listParent, direction)
+      return
+    }
+
+    // Adjacent sibling is a Quote: enter it. Symmetric to the single-block
+    // quote-entry path in #moveTopLevelBlock — when the group is in a list
+    // that sits right next to a Quote (e.g. a list that just exited the
+    // quote and is about to re-enter), one press re-enters the quote.
+    const isUp = direction === "up"
+    const adjacent = isUp ? currentList.getPreviousSibling() : currentList.getNextSibling()
+    if (adjacent && $isQuoteNode(adjacent)) {
+      this.#enterGroupIntoQuote(group, currentList, adjacent, direction)
+      return
+    }
+
+    // Root-level list: exit the list entirely
+    if (!$isListItemNode(listParent)) {
+      this.#exitGroupFromList(group, currentList, direction)
+      return
+    }
+
+    // Nested list: promote to parent list level (one level per move,
+    // matching single-item depth-first traversal behavior)
+    this.#promoteGroupOneLevel(group, currentList, direction)
+  }
+
+  // Merge a group's LIs into a Quote that's adjacent to the current list.
+  // If the quote's edge-child is a same-type list, the group's items get
+  // appended/prepended to that list so the quote stays tidy (no pile-up
+  // of adjacent same-type lists inside the quote). Otherwise the entire
+  // currentList is moved into the quote.
+  #enterGroupIntoQuote(group, currentList, quote, direction) {
+    const isUp = direction === "up"
+    const listType = currentList.getListType()
+
+    // Target: existing adjacent list in the quote of the same type.
+    const edge = isUp ? quote.getLastChild() : quote.getFirstChild()
+    const targetList = edge && $isListNode(edge) && edge.getListType() === listType ? edge : null
+
+    // Capture old keys before any move so we can rewrite selection /
+    // anchor / focus / wrappedOrigins to the post-COW keys returned by
+    // node.getLatest() after the moves complete. Lexical clones nodes
+    // via getWritable() during remove()/append(); the JS reference still
+    // points at the original instance with its (now stale) key.
+    const oldKeys = group.map(g => g.node.getKey())
+
+    if (targetList) {
+      // Merge items into the existing list.
+      if (isUp) {
+        for (const { node, wrapper } of group) {
+          node.remove()
+          targetList.append(node)
+          if (wrapper) { wrapper.remove(); targetList.append(wrapper) }
+        }
+      } else {
+        // For DOWN, prepend items so they appear at the start in order.
+        // Keep inserting BEFORE the original first LI so [A, B, C] end
+        // up as [A, B, C, existing…]. Falling back to end-append after
+        // the first iteration would interleave incorrectly.
+        const firstLi = this.#findFirstRealItem(targetList)
+        for (const { node, wrapper } of group) {
+          node.remove()
+          if (firstLi && firstLi.getParent()) firstLi.insertBefore(node)
+          else targetList.append(node)
+          if (wrapper) { wrapper.remove(); node.insertAfter(wrapper) }
+        }
+      }
+      this.#cleanupEmptyList(currentList)
+      this.#rewriteGroupKeysAfterMove(group, oldKeys)
+    } else {
+      // No adjacent same-type list in the quote — place each group item at
+      // the appropriate edge of the quote. Movement-wrapped LIs whose only
+      // block child is a paragraph or heading get UNWRAPPED into the quote
+      // (the LI was created by movement to bridge the list, so once we land
+      // in a container that natively holds those blocks, restore the
+      // original shape). Other LIs (with structural children, decorators,
+      // tables, etc.) go into a fresh sub-list so their structure stays
+      // valid; the sub-list is created lazily so we don't leave an empty
+      // list behind when every item unwraps.
+      let lazyList = null
+      function ensureList() {
+        if (lazyList) return lazyList
+        lazyList = $createListNode(listType)
+        if (isUp) {
+          quote.append(lazyList)
+        } else {
+          const first = quote.getFirstChild()
+          if (first) first.insertBefore(lazyList)
+          else quote.append(lazyList)
+        }
+        return lazyList
+      }
+      // For DOWN we want items to appear at the TOP of the quote in order.
+      // Build the insertion sequence outermost-first using an anchor that
+      // tracks the last inserted node so order is preserved.
+      let downAnchor = null
+      function placeAtQuoteEdge(node) {
+        if (isUp) {
+          quote.append(node)
+        } else if (downAnchor) {
+          downAnchor.insertAfter(node)
+          downAnchor = node
+        } else {
+          const first = quote.getFirstChild()
+          if (first) first.insertBefore(node)
+          else quote.append(node)
+          downAnchor = node
+        }
+      }
+
+      // Track which group entries took the unwrap path so we don't double-
+      // rewrite their selection keys (the unwrap branch already handles its
+      // own key transition LI → inner block).
+      const unwrappedIndices = new Set()
+      for (let gi = 0; gi < group.length; gi++) {
+        const { node, wrapper } = group[gi]
+        const innerBlock = this.#movementWrappedInnerBlockToUnwrap(node, wrapper)
+        if (innerBlock) {
+          // Unwrap: extract the inner paragraph/heading (or wrap loose
+          // inline children in a paragraph) and drop the LI shell.
+          // Subsequent re-entry into a list re-wraps via #moveGroupIntoList,
+          // which marks the new LI as movement-wrapped — so the round-trip
+          // (quote → list → root) still unwraps cleanly at each boundary.
+          const oldKey = node.getKey()
+          this.#wrappedOrigins.untrack(oldKey)
+          if (wrapper) wrapper.remove()
+          if ($isElementNode(innerBlock) && innerBlock.getParent()) innerBlock.remove()
+          node.remove()
+          placeAtQuoteEdge(innerBlock)
+          // Move selection from the now-removed LI to the new inner block.
+          const newKey = innerBlock.getKey()
+          if (this.#selectedBlockKeys.has(oldKey)) {
+            this.#selectedBlockKeys.delete(oldKey)
+            this.#selectedBlockKeys.add(newKey)
+          }
+          if (this.#anchorKey === oldKey) this.#anchorKey = newKey
+          if (this.#focusKey === oldKey) this.#focusKey = newKey
+          // Remember this paragraph was once a movement-LI so a subsequent
+          // exit out of the quote re-wraps it as a movement-tracked LI.
+          this.#unwrappedFromMovementKeys.add(newKey)
+          unwrappedIndices.add(gi)
+        } else {
+          // Keep this item as a list item — needs a list inside the quote.
+          const list = ensureList()
+          node.remove()
+          list.append(node)
+          if (wrapper) { wrapper.remove(); list.append(wrapper) }
+        }
+      }
+
+      this.#cleanupEmptyList(currentList)
+      // Rewrite keys for entries that DIDN'T take the unwrap path. The
+      // unwrap path already migrated selection from the LI key to the
+      // inner-block key; for kept-as-LI entries we still need the
+      // post-COW key sync.
+      this.#rewriteGroupKeysAfterMove(group, oldKeys, unwrappedIndices)
+    }
+  }
+
+  // After a group move that performed remove() + append() / insertBefore()
+  // on each node, rewrite #selectedBlockKeys / #anchorKey / #focusKey /
+  // wrappedOrigins from each node's old key to its post-COW key. Lexical
+  // clones nodes via getWritable() during tree mutations; the JS reference
+  // we hold (group[i].node) keeps the original instance, so calling
+  // .getLatest() follows the COW chain to the live node and .getKey() on
+  // it returns the new identity. `skipIndices` lets a caller exclude
+  // entries that already had bespoke key migration (e.g., LI → inner-block
+  // unwrap into a quote).
+  #rewriteGroupKeysAfterMove(group, oldKeys, skipIndices = null) {
+    for (let i = 0; i < group.length; i++) {
+      if (skipIndices && skipIndices.has(i)) continue
+      const oldKey = oldKeys[i]
+      const node = group[i].node
+      const newKey = node.getLatest ? node.getLatest().getKey() : node.getKey()
+      if (oldKey === newKey) continue
+      if (this.#selectedBlockKeys.has(oldKey)) {
+        this.#selectedBlockKeys.delete(oldKey)
+        this.#selectedBlockKeys.add(newKey)
+      }
+      if (this.#anchorKey === oldKey) this.#anchorKey = newKey
+      if (this.#focusKey === oldKey) this.#focusKey = newKey
+      this.#wrappedOrigins.replaceKey(oldKey, newKey)
+    }
+  }
+
+  // If `node` is a movement-wrapped LI whose only block child is a paragraph
+  // or heading (and it has no structural-wrapper children below it), return
+  // that inner block. Otherwise null. Used by quote-entry to decide whether
+  // a group item can be unwrapped to its original shape inside the quote.
+  #movementWrappedInnerBlockToUnwrap(node, wrapper) {
+    if (!$isListItemNode(node)) return null
+    if (wrapper) return null // has nested children — preserve list structure
+    const liKey = node.getKey()
+    const isMovementTracked =
+      this.#wrappedOrigins.hasMovementKey(liKey) ||
+      this.#movementWrappedByDOMAttribute(liKey)
+    if (!isMovementTracked) return null
+
+    const children = node.getChildren()
+    if (children.length === 0) return null
+
+    // Block-rendered DecoratorNodes (attachments, images, HRs, embeds) MUST
+    // stay wrapped — never unwrap them into a quote child or wrap them in
+    // a paragraph. <figure> can't live inside <p>; the browser auto-closes
+    // the paragraph and the figure ends up as a sibling, leaving the
+    // empty paragraph in #selectedBlockKeys without the actual decorator.
+    // Visual symptom: the attachment looks "deselected" while peers
+    // (heading, paragraph) keep their highlight. Same misclassification as
+    // $wrapInlineQuoteChildren — DecoratorNode is a leaf, so the
+    // !$isElementNode predicate alone treats it as inline content.
+    if (children.some(c => $isDecoratorNode(c))) return null
+
+    // Single block child (paragraph or heading): return it directly.
+    if (children.length === 1) {
+      const only = children[0]
+      if ($isElementNode(only) && !$isListNode(only)) {
+        const type = only.getType()
+        if (type === "paragraph" || type === "heading") return only
+      }
+    }
+
+    // Otherwise the LI holds inline children directly (Lexical strips the
+    // ParagraphNode wrapper on append). Wrap them in a fresh paragraph so
+    // the blockquote gets a proper block-level child.
+    const allInline = children.every(c => !$isElementNode(c) || (c.isInline && c.isInline()))
+    if (!allInline) return null
+
+    const paragraph = $createParagraphNode()
+    for (const child of children) {
+      paragraph.append(child)
+    }
+    return paragraph
+  }
+
+  // Fallback: a movement-wrapped LI may have its key replaced via Lexical's
+  // copy-on-write between moves. The DOM attribute carries the origin
+  // independently so we can recover the tracking from it.
+  #movementWrappedByDOMAttribute(key) {
+    try {
+      const el = this.editor.getElementByKey(key)
+      if (!el || !el.hasAttribute("data-block-movement-wrapped")) return false
+      return el.dataset.blockMovementWrapped !== "user"
+    } catch (_) { return false }
+  }
+
+  // Exit a group from its containing list AND its containing quote in a
+  // single move. Wraps the group's ListItemNodes in a new sibling list
+  // positioned before/after the quote at the quote's container level.
+  // Used when Cmd+Shift+Up/Down on a group pushes past the list boundary
+  // inside a Quote: one press moves the group out of both the list and
+  // the quote.
+  #exitGroupOutOfQuote(group, currentList, quote, direction) {
+    const isUp = direction === "up"
+    const listType = currentList.getListType()
+
+    // When the quote sits inside an LI (Notion-style quote-as-container
+    // nested in a list), exiting out of the quote should also exit out of
+    // that LI: the items become sibling LIs of the quote-host LI in the
+    // surrounding list. Inserting them inside the quote-host LI alongside
+    // the blockquote produces an invalid Lexical structure (LI with both a
+    // list and a non-list child) that triggers error #66 and freezes
+    // subsequent moves.
+    const quoteParent = quote.getParent()
+    const quoteHostList = quoteParent && $isListItemNode(quoteParent)
+      ? quoteParent.getParent()
+      : null
+
+    if (quoteHostList && $isListNode(quoteHostList)
+        && quoteHostList.getListType() === listType) {
+      // Place each group LI directly into the quote-host list, before/after
+      // the LI that hosts the quote. No wrapping list needed — items are
+      // already LIs of the same type.
+      const anchor = quoteParent
+      if (isUp) {
+        for (const { node, wrapper } of group) {
+          node.remove()
+          anchor.insertBefore(node)
+          if (wrapper) { wrapper.remove(); node.insertAfter(wrapper) }
+        }
+      } else {
+        let insertAfter = anchor
+        for (const { node, wrapper } of group) {
+          node.remove()
+          insertAfter.insertAfter(node)
+          insertAfter = node
+          if (wrapper) { wrapper.remove(); insertAfter.insertAfter(wrapper); insertAfter = wrapper }
+        }
+      }
+      this.#cleanupEmptyList(currentList)
+      if (quote.getChildrenSize() === 0) quote.remove()
+      // If the LI hosting the quote is now empty (we removed the quote
+      // because it had nothing left), remove the LI too so it doesn't
+      // render as an empty bullet.
+      if (!quote.getParent() && quoteParent.getChildrenSize() === 0) {
+        quoteParent.remove()
+      }
+      return
+    }
+
+    // Default: quote is a top-level container — wrap the group in a new
+    // list at the quote's sibling level, matching the original behavior.
+    const newList = $createListNode(listType)
+    for (const { node, wrapper } of group) {
+      node.remove()
+      newList.append(node)
+      if (wrapper) {
+        wrapper.remove()
+        newList.append(wrapper)
+      }
+    }
+    if (isUp) {
+      quote.insertBefore(newList)
+    } else {
+      quote.insertAfter(newList)
+    }
+    this.#cleanupEmptyList(currentList)
+    if (quote.getChildrenSize() === 0) {
+      quote.remove()
+    }
+  }
+
+  // Walk a group of LIs past a sibling that lives next to currentList inside
+  // a blockquote (a paragraph, heading, or another list). Extracts the group
+  // into its own list so non-group siblings in currentList stay behind, then
+  // places the new list on the far side of `adjacent`. If `adjacent` is a
+  // same-type list, the items merge into it instead, so the quote doesn't
+  // accumulate adjacent same-type lists across round trips.
+  #swapGroupPastSiblingInQuote(group, currentList, adjacent, direction) {
+    const isUp = direction === "up"
+    const listType = currentList.getListType()
+
+    // Same-type sibling list → merge into it (group items become its
+    // last/first children depending on direction).
+    if ($isListNode(adjacent) && adjacent.getListType() === listType) {
+      if (isUp) {
+        for (const { node, wrapper } of group) {
+          node.remove()
+          adjacent.append(node)
+          if (wrapper) { wrapper.remove(); adjacent.append(wrapper) }
+        }
+      } else {
+        const firstLi = this.#findFirstRealItem(adjacent)
+        for (const { node, wrapper } of group) {
+          node.remove()
+          if (firstLi && firstLi.getParent()) firstLi.insertBefore(node)
+          else adjacent.append(node)
+          if (wrapper) { wrapper.remove(); node.insertAfter(wrapper) }
+        }
+      }
+      this.#cleanupEmptyList(currentList)
+      return
+    }
+
+    // Other adjacent (paragraph, heading, different-type list, etc.):
+    // extract group items into a new list and place that new list on the
+    // far side of `adjacent`. Going UP, newList lands BEFORE `adjacent`
+    // (which used to sit just above currentList). Going DOWN, it lands
+    // AFTER `adjacent`.
+    const newList = $createListNode(listType)
+    if (isUp) adjacent.insertBefore(newList)
+    else adjacent.insertAfter(newList)
+    for (const { node, wrapper } of group) {
+      node.remove()
+      newList.append(node)
+      if (wrapper) { wrapper.remove(); newList.append(wrapper) }
+    }
+    this.#cleanupEmptyList(currentList)
+  }
+
+  // Exit a group of direct quote children (paragraphs / headings) out of a
+  // blockquote that lives inside an LI in a list. Wraps each item in an LI
+  // and inserts those LIs into the host list before/after the host LI.
+  // Items previously tracked in #unwrappedFromMovementKeys (paragraphs that
+  // came from movement-wrapped LIs in a prior step) get their new LIs
+  // movement-tracked too, so the round-trip back to root unwraps cleanly.
+  #exitGroupToHostList(group, quote, hostLi, hostList, direction) {
+    const isUp = direction === "up"
+
+    let insertAnchor = hostLi
+    const itemsForward = isUp ? group : [ ...group ].reverse()
+    const placed = []
+    for (const { node } of itemsForward) {
+      const wasMovement = this.#unwrappedFromMovementKeys.has(node.getKey())
+      const oldKey = node.getKey()
+
+      const li = $createListItemNode()
+      // Append the original block node into the LI. Lexical typically flattens
+      // a ParagraphNode child into inline children, but a HeadingNode stays
+      // as a wrapped block — both are valid LI shapes here.
+      node.remove()
+      li.append(node)
+
+      if (isUp) {
+        insertAnchor.insertBefore(li)
+      } else {
+        insertAnchor.insertAfter(li)
+        insertAnchor = li
+      }
+
+      if (wasMovement) {
+        this.#wrappedOrigins.trackMovement(li)
+        this.#unwrappedFromMovementKeys.delete(oldKey)
+      }
+      placed.push({ oldKey, newKey: li.getKey() })
+    }
+
+    // Update selection so block-select highlights follow the new LIs.
+    for (const { oldKey, newKey } of placed) {
+      if (this.#selectedBlockKeys.has(oldKey)) {
+        this.#selectedBlockKeys.delete(oldKey)
+        this.#selectedBlockKeys.add(newKey)
+      }
+      if (this.#anchorKey === oldKey) this.#anchorKey = newKey
+      if (this.#focusKey === oldKey) this.#focusKey = newKey
+    }
+
+    // If the quote has no children left, remove the host LI too — the
+    // user just walked the blockquote's entire contents out of it.
+    if (quote.getChildrenSize() === 0) {
+      quote.remove()
+      if (hostLi.getChildrenSize() === 0) hostLi.remove()
+    }
+  }
+
+  // Exit a group from its list to root level using the cursor approach.
+  // A cursor paragraph acts as a stable reference point for placement,
+  // ensuring items maintain document order regardless of how individual
+  // transformations (wrapping/unwrapping) affect the tree.
+  #exitGroupFromList(group, sourceList, direction) {
+    const isUp = direction === "up"
+
+    // Find the outermost list (handles deeply nested items)
+    let outerList = sourceList
+    let p = sourceList.getParent()
+    while (p && ($isListItemNode(p) || $isListNode(p))) {
+      if ($isListNode(p)) outerList = p
+      p = p.getParent()
+    }
+    const listType = sourceList.getListType()
+
+    // Phase 1: Find or create cursor at landing zone. Reuse an adjacent
+    // empty paragraph if one exists (e.g. from a previous exit cycle) so
+    // repeated exit→enter→exit doesn't pile up stale paragraphs.
+    let cursor = null
+    const adjacent = isUp ? outerList.getPreviousSibling() : outerList.getNextSibling()
+    if (adjacent && $isParagraphNode(adjacent) && adjacent.getTextContentSize() === 0) {
+      cursor = adjacent
+    } else {
+      cursor = $createParagraphNode()
+      if (isUp) outerList.insertBefore(cursor)
+      else outerList.insertAfter(cursor)
+    }
+
+    // Phase 2: Transform and place each item relative to the cursor.
+    // Moving UP: insert before cursor → items stack above the list in order.
+    // Moving DOWN: insert after cursor/prev → items stack below the list.
+    let insertRef = cursor
+
+    // Batch consecutive regular list items into a single standalone list
+    // to prevent Lexical's adjacent-list merge from re-combining them.
+    let regularBatch = null
+
+    function flushBatch() {
+      if (!regularBatch) return
+      if (isUp) {
+        cursor.insertBefore(regularBatch)
+      } else {
+        insertRef.insertAfter(regularBatch)
+        insertRef = regularBatch
+      }
+      regularBatch = null
+    }
+
+    for (const { node, wrapper } of group) {
+      if (!node.getParent()) continue
+
+      // Origin-aware branching: user-wrapped items stay as wrapped list
+      // items in a new root-level list (preserving their structure and
+      // any nested children). Movement-wrapped items extract to standalone
+      // — they only became list items as a side-effect of being moved
+      // through a list, and the user wants them back at root level.
+      if (this.#wrappedOrigins.isWrapped(node) && !this.#wrappedOrigins.isUser(node)) {
+        // Flush any batched regular items before inserting an extracted block
+        flushBatch()
+
+        let childrenList = null
+        if (wrapper) {
+          const innerList = wrapper.getChildren().find(c => $isListNode(c))
+          if (innerList) {
+            innerList.remove()
+            childrenList = innerList
+          }
+          wrapper.remove()
+        }
+        const extracted = this.#extractWrappedContent(node)
+        if (extracted) {
+          this.#updateKeyAfterUnwrap(node.getKey(), extracted.getKey())
+          node.remove()
+
+          if (isUp) {
+            cursor.insertBefore(extracted)
+            if (childrenList) cursor.insertBefore(childrenList)
+          } else {
+            insertRef.insertAfter(extracted)
+            insertRef = extracted
+            if (childrenList) {
+              insertRef.insertAfter(childrenList)
+              insertRef = childrenList
+            }
+          }
+        }
+      } else {
+        // Regular list item OR user-wrapped list item: batch into a
+        // root-level list, keeping any structural wrapper with nested
+        // children attached so the subtree stays intact.
+        if (!regularBatch) regularBatch = $createListNode(listType)
+        if (wrapper) wrapper.remove()
+        node.remove()
+        regularBatch.append(node)
+        if (wrapper) regularBatch.append(wrapper)
+      }
+    }
+
+    // Flush any remaining regular items
+    flushBatch()
+
+    // Phase 3: Clean up empty source list, then remove cursor.
+    // Clean up BEFORE cursor removal so the source list is gone if empty,
+    // preventing false adjacency detection.
+    this.#cleanupEmptyList(sourceList)
+
+    // Cursor removal can cause adjacent same-type lists to merge during
+    // Lexical reconciliation. Keep the cursor as a separator when the
+    // prev and next siblings are both lists of the same type.
+    if (cursor.getParent()) {
+      const prev = cursor.getPreviousSibling()
+      const next = cursor.getNextSibling()
+      const wouldMerge = prev && $isListNode(prev)
+        && next && $isListNode(next)
+        && prev.getListType() === next.getListType()
+
+      if (!wouldMerge) cursor.remove()
+    }
+  }
+
+  // Promote a group one level up within a nested list.
+  // Detaches all items and re-inserts them at the parent list level.
+  #promoteGroupOneLevel(group, currentList, direction) {
+    const isUp = direction === "up"
+    const listParent = currentList.getParent()
+
+    // List inside a Quote: Lexical (and HTML) doesn't allow LIs to be
+    // direct children of a Quote. Wrap the promoted items in a new list
+    // inserted next to the current list inside the quote instead, so the
+    // items remain valid list items in their new position.
+    if ($isQuoteNode(listParent)) {
+      const listType = currentList.getListType()
+      const newList = $createListNode(listType)
+      if (isUp) currentList.insertBefore(newList)
+      else currentList.insertAfter(newList)
+      for (const { node, wrapper } of group) {
+        node.remove()
+        newList.append(node)
+        if (wrapper) {
+          wrapper.remove()
+          newList.append(wrapper)
+        }
+      }
+      this.#cleanupEmptyList(currentList)
+      return
+    }
+
+    // Determine insert anchor at the parent level
+    let insertAnchor
+    if ($isListItemNode(listParent) && $isStructuralWrapper(listParent)) {
+      const textSibling = listParent.getPreviousSibling()
+      insertAnchor = (isUp && textSibling && $isListItemNode(textSibling))
+        ? textSibling : listParent
+    } else {
+      insertAnchor = currentList
+    }
+
+    // Detach all items (reverse order to preserve sibling references)
+    for (let i = group.length - 1; i >= 0; i--) {
+      if (group[i].wrapper) group[i].wrapper.remove()
+      group[i].node.remove()
+    }
+
+    // Re-insert at parent level
+    if (isUp) {
+      for (let i = 0; i < group.length; i++) {
+        insertAnchor.insertBefore(group[i].node)
+        if (group[i].wrapper) group[i].node.insertAfter(group[i].wrapper)
+      }
+    } else {
+      let insertAfter = insertAnchor
+      for (let i = 0; i < group.length; i++) {
+        insertAfter.insertAfter(group[i].node)
+        if (group[i].wrapper) group[i].node.insertAfter(group[i].wrapper)
+        insertAfter = group[i].wrapper || group[i].node
+      }
+    }
+
+    // Cleanup empty source list
+    this.#cleanupEmptyList(currentList)
+
+    // Lexical may insert placeholder empty LIs when items are removed from
+    // a nested list. Prune any empty non-structural LIs at the target level.
+    const targetList = group[0].node.getParent()
+    if (targetList && $isListNode(targetList)) {
+      for (const child of [ ...targetList.getChildren() ]) {
+        if ($isListItemNode(child) && !$isStructuralWrapper(child)
+            && child.getTextContentSize() === 0
+            && !this.#selectedBlockKeys.has(child.getKey())) {
+          child.remove()
+        }
+      }
+    }
+  }
+
+  // Move a group of standalone blocks into an adjacent list.
+  // All items enter at root level of the target list, maintaining
+  // document order. Non-list blocks get wrapped in ListItemNodes.
+  // Standalone lists have their items extracted and inserted directly.
+  //   DOWN: items placed before the first real item in the target list
+  //   UP: items placed after the last real item in the target list
+  #moveGroupIntoList(group, targetList, direction) {
+    const isUp = direction === "up"
+    const anchor = isUp
+      ? this.#findLastRealItem(targetList)
+      : this.#findFirstRealItem(targetList)
+
+    // Track insert position: for DOWN, insertBefore anchor; for UP, insertAfter
+    let insertRef = anchor
+
+    for (const { node } of group) {
+      if (!node.getParent()) continue
+
+      // Collect items to insert from this node
+      const toInsert = [] // [{ listItem, oldKey?, isWrapped? }]
+
+      if ($isListNode(node)) {
+        // Standalone list: extract its children directly
+        for (const child of [ ...node.getChildren() ]) {
+          toInsert.push({ listItem: child })
+        }
+        node.remove()
+      } else {
+        // Non-list block (heading, blockquote, paragraph): wrap in ListItemNode
+        const oldKey = node.getKey()
+        const listItem = $createListItemNode()
+        listItem.append(node)
+        toInsert.push({ listItem, oldKey, isWrapped: true })
+      }
+
+      // Insert all items at the boundary position
+      for (const { listItem, oldKey, isWrapped } of toInsert) {
+        if (isUp) {
+          if (insertRef) {
+            insertRef.insertAfter(listItem)
+          } else {
+            targetList.append(listItem)
+          }
+          insertRef = listItem
+        } else {
+          if (anchor) {
+            anchor.insertBefore(listItem)
+          } else {
+            targetList.append(listItem)
+          }
+        }
+
+        if (isWrapped) {
+          this.#wrappedOrigins.trackMovement(listItem)
+          const newKey = listItem.getKey()
+          if (this.#selectedBlockKeys.has(oldKey)) {
+            this.#selectedBlockKeys.delete(oldKey)
+            this.#selectedBlockKeys.add(newKey)
+            if (this.#anchorKey === oldKey) this.#anchorKey = newKey
+            if (this.#focusKey === oldKey) this.#focusKey = newKey
+          }
+        }
+
+        // Inherit color from the parent list item if it has one
+        this.#inheritParentHighlight(listItem)
+      }
+    }
+  }
+
+  #moveSingleBlock(nodeKey, direction) {
+    const node = $getNodeByKey(nodeKey)
+    if (!node || !node.getParent()) return
+
+    if ($isListItemNode(node)) {
+      this.#moveListItem(node, direction)
+    } else {
+      const parent = node.getParent()
+      if ($isListItemNode(parent)) {
+        this.#moveListItem(parent, direction)
+      } else {
+        this.#moveTopLevelBlock(node, direction)
+      }
+    }
+  }
+
+  #moveListItem(node, direction) {
+    const parent = node.getParent()
+    if (!$isListNode(parent)) return
+
+    const isDown = direction === "down"
+    const parentOfList = parent.getParent()
+    const isRootLevel = !$isListItemNode(parentOfList)
+
+    // If this is the only real item in a root-level list, check if it
+    // should unwrap (hidden-bullet block) or move the whole list.
+    // User-wrapped items skip the unwrap path — the list moves as a unit
+    // so the item keeps its wrapping. Only Shift+Tab unwraps them.
+    if (isRootLevel && this.#countRealItems(parent) === 1) {
+      if (!this.#wrappedOrigins.isUser(node)) {
+        const unwrapped = this.#unwrapIfNonListContent(node)
+        if (unwrapped) {
+          // Hidden-bullet block: unwrap back to standalone.
+          unwrapped.remove()
+          if (isDown) {
+            parent.insertAfter(unwrapped)
+          } else {
+            parent.insertBefore(unwrapped)
+          }
+          this.#updateKeyAfterUnwrap(node.getKey(), unwrapped.getKey())
+          node.remove()
+          this.#cleanupEmptyList(parent)
+          return
+        }
+      }
+      // Normal single list item (or user-wrapped): move the entire list as a block
+      this.#moveTopLevelBlock(parent, direction)
+      return
+    }
+
+    // Find the adjacent sibling, skipping structural wrapper ListItemNodes
+    let sibling = isDown ? node.getNextSibling() : node.getPreviousSibling()
+    while (sibling && $isListItemNode(sibling) && $isStructuralWrapper(sibling)) {
+      sibling = isDown ? sibling.getNextSibling() : sibling.getPreviousSibling()
+    }
+
+    if (sibling && $isListItemNode(sibling)) {
+      // Adjacent LI whose only child is a blockquote (Notion-style
+      // quote-as-container LI like the Kilo / Delta examples): enter the
+      // quote instead of nesting under the LI. Mirrors the group-move
+      // behavior so single-item moves don't silently hop past the quote.
+      if (sibling.getChildrenSize() === 1) {
+        const only = sibling.getFirstChild()
+        if ($isQuoteNode(only)) {
+          this.#enterGroupIntoQuote(
+            [ { node, wrapper: this.#getOwnStructuralWrapper(node) } ],
+            parent,
+            only,
+            direction
+          )
+          return
+        }
+      }
+      // Has adjacent text sibling → nest under it
+      this.#nestListItemUnderSibling(node, sibling, parent, isDown)
+    } else {
+      // At boundary of list (no adjacent sibling) — promote to parent level.
+      // Works for both wrapped blocks and regular list items uniformly.
+      // #promoteListItem differentiates behavior at root level:
+      //   - Wrapped blocks: extract and exit as standalone elements
+      //   - Regular list items: wrap in new sibling list (blocked at doc start)
+      this.#promoteListItem(node, parent, isDown)
+    }
+  }
+
   #countRealItems(listNode) {
     let count = 0
     for (const child of listNode.getChildren()) {
@@ -2077,6 +3861,157 @@ export class BlockSelectionExtension extends LexxyExtension {
     return count
   }
 
+  // Nest a list item as a child of an adjacent sibling.
+  // Moving UP → become the LAST child of the previous sibling's nested list.
+  // Moving DOWN → become the FIRST child of the next sibling's nested list.
+  //
+  // Lexical's list structure uses a SEPARATE structural wrapper ListItemNode
+  // (with class NESTED_LISTITEM_CLASS) to hold nested lists. The text
+  // ListItemNode and the wrapper are siblings, NOT parent-child. Appending a
+  // ListNode directly to a text ListItemNode corrupts its bullet marker
+  // because EarlyEscapeListItemNode.#updateBulletDepth removes data-bullet-depth
+  // when the item has a ListNode child.
+  // Nest an entire group under a target sibling, following the same
+  // depth-first traversal pattern as single-item movement.
+  // DOWN → group becomes first children of target's nested list
+  // UP → group becomes last children of target's nested list
+  #nestGroupUnderSibling(group, target, direction) {
+    const isDown = direction === "down"
+    const currentList = group[0].node.getParent()
+
+    // Find or create the target's structural wrapper and nested list
+    let nestedList = null
+    const wrapperCandidate = target.getNextSibling()
+    if (wrapperCandidate && $isListItemNode(wrapperCandidate)
+        && $isStructuralWrapper(wrapperCandidate)) {
+      for (const child of wrapperCandidate.getChildren()) {
+        if ($isListNode(child)) {
+          nestedList = child
+          break
+        }
+      }
+    }
+
+    // Check if moving will empty the source list
+    const sourceList = group[0].node.getParent()
+    let sourceWrapperKey = null
+    if (sourceList && $isListNode(sourceList)
+        && this.#countRealItems(sourceList) <= group.length) {
+      const sourceWrapper = sourceList.getParent()
+      if (sourceWrapper && $isListItemNode(sourceWrapper)
+          && $isStructuralWrapper(sourceWrapper)) {
+        sourceWrapperKey = sourceWrapper.getKey()
+      }
+    }
+
+    if (!nestedList) {
+      nestedList = $createListNode(currentList.getListType())
+      const wrapper = $createListItemNode()
+      wrapper.append(nestedList)
+      target.insertAfter(wrapper)
+    }
+
+    // Move all group items into the nested list
+    if (isDown) {
+      // Insert as first children (before existing), maintaining order.
+      // firstChild is captured once — all items insertBefore it to keep order.
+      const firstChild = nestedList.getFirstChild()
+      for (let i = 0; i < group.length; i++) {
+        const { node, wrapper } = group[i]
+        if (wrapper) wrapper.remove()
+        node.remove()
+        if (firstChild) {
+          firstChild.insertBefore(node)
+        } else {
+          nestedList.append(node)
+        }
+        if (wrapper) node.insertAfter(wrapper)
+      }
+    } else {
+      // Insert as last children (after existing), maintaining order
+      for (let i = 0; i < group.length; i++) {
+        const { node, wrapper } = group[i]
+        if (wrapper) wrapper.remove()
+        node.remove()
+        nestedList.append(node)
+        if (wrapper) nestedList.append(wrapper)
+      }
+    }
+
+    // Cleanup empty source list/wrapper
+    if (sourceWrapperKey) {
+      this.#forceDestroyWrapper(sourceWrapperKey)
+    }
+  }
+
+  #nestListItemUnderSibling(node, sibling, currentList, isDown) {
+    // In Lexical's list model, a text ListItemNode's nested children live
+    // in a structural wrapper ListItemNode that is the NEXT sibling of the
+    // text item. Look for an existing wrapper after the sibling, making
+    // sure it's actually a structural wrapper (not the node being moved).
+    let nestedList = null
+    const wrapperCandidate = sibling.getNextSibling()
+
+    if (wrapperCandidate && $isListItemNode(wrapperCandidate)
+        && $isStructuralWrapper(wrapperCandidate)
+        && !wrapperCandidate.is(node)) {
+      for (const child of wrapperCandidate.getChildren()) {
+        if ($isListNode(child)) {
+          nestedList = child
+          break
+        }
+      }
+    }
+
+    // Capture the node's own structural wrapper (children) BEFORE the move.
+    // It travels with the node as a unit.
+    const ownWrapper = this.#getOwnStructuralWrapper(node)
+
+    // Check if moving the node will empty its parent list BEFORE the move.
+    // If so, save the structural wrapper key so we can destroy it after.
+    const sourceList = node.getParent()
+    let sourceWrapperKey = null
+    if (sourceList && $isListNode(sourceList) && this.#countRealItems(sourceList) <= 1) {
+      const sourceWrapper = sourceList.getParent()
+      if (sourceWrapper && $isListItemNode(sourceWrapper) && $isStructuralWrapper(sourceWrapper)) {
+        sourceWrapperKey = sourceWrapper.getKey()
+      }
+    }
+
+    if (!nestedList) {
+      // Create a new structural wrapper + nested list after the sibling
+      nestedList = $createListNode(currentList.getListType())
+      const wrapper = $createListItemNode()
+      wrapper.append(nestedList)
+      sibling.insertAfter(wrapper)
+    }
+
+    // Move the node into the nested list. The append/insertBefore calls
+    // atomically detach the node from its old parent and insert it here —
+    // no separate node.remove() call, so the old list is never in an empty
+    // state that Lexical could normalize with placeholder items.
+    if (isDown) {
+      const firstChild = nestedList.getFirstChild()
+      if (firstChild) {
+        firstChild.insertBefore(node)
+      } else {
+        nestedList.append(node)
+      }
+    } else {
+      nestedList.append(node)
+    }
+
+    // Move the node's children wrapper right after the node in the new list
+    if (ownWrapper) {
+      node.insertAfter(ownWrapper)
+    }
+
+    // Destroy the old structural wrapper if the move emptied its list
+    if (sourceWrapperKey) {
+      this.#forceDestroyWrapper(sourceWrapperKey)
+    }
+  }
+
   // Get the structural wrapper (children container) that immediately follows
   // a list item, if any. Returns null if the node has no children.
   #getOwnStructuralWrapper(node) {
@@ -2085,6 +4020,518 @@ export class BlockSelectionExtension extends LexxyExtension {
       return next
     }
     return null
+  }
+
+  // Check if the group's nodes (and their wrappers) account for every
+  // child of the given list — i.e., the group IS the entire list content.
+  #groupSpansEntireList(group, list) {
+    const memberKeys = new Set()
+    for (const { node, wrapper } of group) {
+      memberKeys.add(node.getKey())
+      if (wrapper) memberKeys.add(wrapper.getKey())
+    }
+    for (const child of list.getChildren()) {
+      if (!memberKeys.has(child.getKey())) return false
+    }
+    return true
+  }
+
+  // Promote a list item out of its current list to the parent level.
+  // Nested lists: move to the parent list (one level up).
+  // Root-level lists:
+  //   - Wrapped blocks (entered via block movement): extract and exit as standalone
+  //   - Regular list items: wrap in a new sibling ListNode (blocked at doc start)
+  #promoteListItem(node, currentList, isDown) {
+    const listParent = currentList.getParent()
+
+    if ($isListItemNode(listParent)) {
+      // Nested list: move to parent list level.
+      const parentList = listParent.getParent()
+      const isTargetRootLevel = parentList && !$isListItemNode(parentList.getParent())
+
+      // User-wrapped blocks (Turn-into headings/quotes/etc.) skip the
+      // root-level sibling-between position when promoting from a nested
+      // list — they either nest into the adjacent root-level sibling
+      // (continuing traversal) or exit the list as a standalone block.
+      // Movement-wrapped items (transient attachments/tables/etc. drifting
+      // through a list) DO want the normal alternation: nest under
+      // sibling N, promote to sibling-between N and N+1, nest under N+1,
+      // matching what a regular non-wrapped block does so the user can
+      // pause at every position. So gate on isUser, not isWrapped.
+      if (isTargetRootLevel && this.#wrappedOrigins.isUser(node)) {
+        this.#promoteWrappedBlockThroughRoot(node, currentList, listParent, parentList, isDown)
+        return
+      }
+
+      // Standard promotion: move to parent list level.
+      // Capture the node's children wrapper BEFORE moving.
+      const ownWrapper = this.#getOwnStructuralWrapper(node)
+
+      // Standard promotion: move to parent list level (one level up).
+      // The listParent is the structural wrapper ListItemNode. When moving
+      // UP, go before the TEXT ListItemNode that precedes the wrapper.
+      if (isDown) {
+        listParent.insertAfter(node)
+      } else {
+        const textSibling = listParent.getPreviousSibling()
+        if (textSibling && $isListItemNode(textSibling)) {
+          textSibling.insertBefore(node)
+        } else {
+          listParent.insertBefore(node)
+        }
+      }
+      if (ownWrapper) node.insertAfter(ownWrapper)
+      this.#cleanupEmptyList(currentList)
+    } else {
+      // Root-level list boundary.
+
+      // Movement-wrapped items only: extract content to standalone and
+      // place beside the list. These drifted in via arrow movement; the
+      // user wants them out as plain blocks.
+      // User-wrapped items fall through to the "regular list item" path
+      // below so they stay wrapped in a new sibling list — only Shift+Tab
+      // explicitly outdents them to standalone.
+      if (this.#wrappedOrigins.isWrapped(node) && !this.#wrappedOrigins.isUser(node)) {
+        // Carry children out with the block
+        const ownWrapper = this.#getOwnStructuralWrapper(node)
+        let childrenList = null
+        if (ownWrapper) {
+          const innerList = ownWrapper.getChildren().find(c => $isListNode(c))
+          if (innerList) {
+            innerList.remove()
+            childrenList = innerList
+          }
+          ownWrapper.remove()
+        }
+
+        const extracted = this.#extractWrappedContent(node)
+        if (extracted) {
+          const nodeKey = node.getKey()
+          node.remove()
+          this.#cleanupEmptyList(currentList)
+          if (isDown) {
+            currentList.insertAfter(extracted)
+            if (childrenList) extracted.insertAfter(childrenList)
+          } else {
+            currentList.insertBefore(extracted)
+            if (childrenList) extracted.insertAfter(childrenList)
+          }
+          this.#updateKeyAfterUnwrap(nodeKey, extracted.getKey())
+          return
+        }
+      }
+
+      // Regular list items and user-wrapped items: wrap in a new sibling
+      // list and move it. Can't break out upward if at document start —
+      // but a list inside a blockquote with no prior sibling can still
+      // escape UP out of the quote (handled below when the new sibling
+      // list reaches the quote boundary via #moveTopLevelBlock).
+      if (!isDown && !currentList.getPreviousSibling() && !$isQuoteNode(currentList.getParent())) return
+
+      // Carry the node's children (structural wrapper) along when promoting
+      const ownWrapper = this.#getOwnStructuralWrapper(node)
+
+      const newList = $createListNode(currentList.getListType())
+      newList.append(node)
+      if (ownWrapper) {
+        newList.append(ownWrapper)
+      }
+
+      if (isDown) {
+        currentList.insertAfter(newList)
+      } else {
+        currentList.insertBefore(newList)
+      }
+      this.#cleanupEmptyList(currentList)
+      this.#moveTopLevelBlock(newList, isDown ? "down" : "up")
+    }
+  }
+
+  // When a wrapped block promotes from a nested list and the target is the
+  // root-level list, skip root level: nest directly into the adjacent
+  // root-level sibling (continuing traversal) or exit the list entirely.
+  #promoteWrappedBlockThroughRoot(node, currentList, wrapper, rootList, isDown) {
+    const ownerItem = wrapper.getPreviousSibling()
+    let targetSibling = null
+
+    if (isDown) {
+      // Look for the next real item after the wrapper at root level
+      let candidate = wrapper.getNextSibling()
+      while (candidate && $isListItemNode(candidate) && $isStructuralWrapper(candidate)) {
+        candidate = candidate.getNextSibling()
+      }
+      if (candidate && $isListItemNode(candidate) && !$isStructuralWrapper(candidate)) {
+        targetSibling = candidate
+      }
+    } else {
+      // Look for the prev real item before the owner at root level
+      if (ownerItem && $isListItemNode(ownerItem) && !$isStructuralWrapper(ownerItem)) {
+        let candidate = ownerItem.getPreviousSibling()
+        while (candidate && $isListItemNode(candidate) && $isStructuralWrapper(candidate)) {
+          candidate = candidate.getPreviousSibling()
+        }
+        if (candidate && $isListItemNode(candidate) && !$isStructuralWrapper(candidate)) {
+          targetSibling = candidate
+        }
+      }
+    }
+
+    // Will the source wrapper be empty after the node moves out?
+    const shouldDestroyWrapper = this.#countRealItems(currentList) <= 1
+    const wrapperKey = shouldDestroyWrapper ? wrapper.getKey() : null
+
+    // Don't nest under a sibling that's also being moved as part of the
+    // same selection group — they should stay at the same level.
+    if (targetSibling && this.#selectedBlockKeys.has(targetSibling.getKey())) {
+      targetSibling = null
+    }
+
+    if (targetSibling) {
+      // Nest under the adjacent root-level sibling (skip root level).
+      // #nestListItemUnderSibling handles atomic move and cleanup.
+      this.#nestListItemUnderSibling(node, targetSibling, rootList, isDown)
+    } else if (this.#wrappedOrigins.isUser(node)) {
+      // User-wrapped: exit to a NEW root-level list beside the source,
+      // carrying the structural wrapper (and its nested children) intact.
+      // The item stays a wrapped list item — only Shift+Tab unwraps.
+      const ownWrapper = this.#getOwnStructuralWrapper(node)
+      if (ownWrapper) ownWrapper.remove()
+      node.remove()
+
+      const newList = $createListNode(rootList.getListType())
+      newList.append(node)
+      if (ownWrapper) newList.append(ownWrapper)
+
+      if (isDown) rootList.insertAfter(newList)
+      else rootList.insertBefore(newList)
+    } else {
+      // Movement-wrapped: extract content to standalone and drop beside
+      // the list. The user was just moving a non-list block through — get
+      // it out the other side unwrapped.
+      const ownWrapper = this.#getOwnStructuralWrapper(node)
+      let childrenList = null
+      if (ownWrapper) {
+        const innerList = ownWrapper.getChildren().find(c => $isListNode(c))
+        if (innerList) {
+          innerList.remove()
+          childrenList = innerList
+        }
+        ownWrapper.remove()
+      }
+
+      const extracted = this.#extractWrappedContent(node)
+      if (extracted) {
+        const nodeKey = node.getKey()
+        node.remove()
+        if (isDown) {
+          rootList.insertAfter(extracted)
+        } else {
+          rootList.insertBefore(extracted)
+        }
+        if (childrenList) extracted.insertAfter(childrenList)
+        this.#updateKeyAfterUnwrap(nodeKey, extracted.getKey())
+      } else {
+        // Fallback: place at root level if extraction fails
+        if (isDown) {
+          wrapper.insertAfter(node)
+        } else {
+          if (ownerItem && $isListItemNode(ownerItem)) {
+            ownerItem.insertBefore(node)
+          } else {
+            wrapper.insertBefore(node)
+          }
+        }
+      }
+    }
+
+    // Destroy the structural wrapper directly (not via the list key).
+    // This removes the wrapper, its nested list, and any Lexical-added
+    // placeholder items in one shot.
+    if (wrapperKey) {
+      this.#forceDestroyWrapper(wrapperKey)
+    }
+  }
+
+  // Extract the wrapped content from a ListItemNode that entered via block
+  // movement. Returns a standalone node ready for root-level placement, or null.
+  // - Non-paragraph blocks (h2, code, etc.): detaches and returns the child
+  // - Paragraphs (merged by Lexical into the <li>): creates a new ParagraphNode
+  //   and moves the <li>'s children into it
+  // - Regular list items (not wrapped): returns null
+  // For non-paragraph blocks: always extracts (content heuristic).
+  // For paragraph-content items: only extracts if tracked as wrapped.
+  // Returns a standalone node or null.
+  #extractWrappedContent(listItemNode) {
+    const children = listItemNode.getChildren()
+    if (children.length === 0) return null
+
+    // Non-paragraph block child (heading, code, table, HR, etc.) — always extract.
+    // Matches both ElementNodes (heading, code, table) and DecoratorNodes (HR, images).
+    // Pass preserveEmptyParent=true so Lexical's $removeNode doesn't cascade-
+    // remove the now-empty listItem (and its ancestor list) — callers still
+    // need those parent references to place the extracted content.
+    if (children.length === 1
+        && ($isElementNode(children[0]) || $isDecoratorNode(children[0]))
+        && !$isListNode(children[0]) && !$isParagraphNode(children[0])) {
+      const child = children[0]
+      child.remove(true)
+      return child
+    }
+
+    // Paragraph case: Lexical merges <p> content into <li> as raw inline
+    // nodes (TextNode, spans). Reconstruct a ParagraphNode from them.
+    // Only for wrapped blocks (not regular list items).
+    if (this.#wrappedOrigins.isWrapped(listItemNode)) {
+      // Check if there's still a ParagraphNode child
+      for (const child of children) {
+        if ($isParagraphNode(child)) {
+          child.remove(true)
+          return child
+        }
+      }
+      // No ParagraphNode — content is inline. Wrap in a new paragraph.
+      const hasContent = children.some(c => !$isListNode(c))
+      if (hasContent) {
+        const paragraph = $createParagraphNode()
+        for (const child of [ ...listItemNode.getChildren() ]) {
+          if (!$isListNode(child)) {
+            paragraph.append(child)
+          }
+        }
+        return paragraph.getChildrenSize() > 0 ? paragraph : null
+      }
+    }
+
+    return null
+  }
+
+  // Legacy alias used by #promoteListItem
+  #unwrapIfNonListContent(listItemNode) {
+    return this.#extractWrappedContent(listItemNode)
+  }
+
+  // Move a top-level block. When the adjacent sibling is a ListNode:
+  //   ListNode (regular list items): merge items as siblings at the boundary
+  //   Non-list block: wrap in ListItemNode and nest under first/last item
+  #moveTopLevelBlock(node, direction) {
+    const isDown = direction === "down"
+    let sibling = isDown ? node.getNextSibling() : node.getPreviousSibling()
+
+    if (!sibling) {
+      // No adjacent sibling inside the current container. If the container
+      // is a blockquote (Notion-style quote-as-container model), exit the
+      // quote by moving the node just before/after the quote itself. This
+      // is what lets a heading/list/code inside a quote escape when it's
+      // the first or last child.
+      const parent = node.getParent()
+      if (parent && $isQuoteNode(parent)) {
+        // When the quote sits inside an LI in a list, exiting straight to
+        // the LI would put the node alongside the blockquote inside that
+        // LI — an invalid structure that confuses subsequent moves (the
+        // user sees the blockquote "drag along" with later presses). Wrap
+        // the node in an LI and slot it into the surrounding list at the
+        // host LI's position instead. Mirrors the multi-block path
+        // (#exitGroupToHostList).
+        const quoteHostLi = parent.getParent()
+        const quoteHostList = quoteHostLi && $isListItemNode(quoteHostLi)
+          ? quoteHostLi.getParent()
+          : null
+        if (quoteHostList && $isListNode(quoteHostList)) {
+          this.#exitGroupToHostList(
+            [ { node, wrapper: null } ],
+            parent,
+            quoteHostLi,
+            quoteHostList,
+            direction
+          )
+          return
+        }
+
+        node.remove()
+        if (isDown) {
+          parent.insertAfter(node)
+        } else {
+          parent.insertBefore(node)
+        }
+      }
+      return
+    }
+
+    // Entering a blockquote: treat it like a container we can step into,
+    // mirroring how we descend into lists. Moving DOWN onto a quote puts
+    // the node at the start of the quote's children; moving UP onto a
+    // quote puts it at the end.
+    if ($isQuoteNode(sibling)) {
+      node.remove()
+      if (isDown) {
+        const firstChild = sibling.getFirstChild()
+        if (firstChild) {
+          firstChild.insertBefore(node)
+        } else {
+          sibling.append(node)
+        }
+      } else {
+        sibling.append(node)
+      }
+      return
+    }
+
+    // Lexical inserts empty separator paragraphs (ProvisionalParagraphNode)
+    // around any block that doesn't accept text on its boundary — both
+    // DecoratorNodes (HR, images, attachments) AND ElementNodes that
+    // override canInsertTextBefore/After to return false (e.g. WrappedTableNode).
+    // Without skipping those separators, moving a Table past an Attachment
+    // (or vice versa) only swaps with the invisible separator, then Lexical
+    // re-inserts a fresh separator on the other side, leaving the user
+    // visually stuck. If the target is a ListNode, fall through to the
+    // list-handling logic below.
+    const nodeFlankedByProvisionals = $isDecoratorNode(node) ||
+      ($isElementNode(node) && !node.canInsertTextBefore() && !node.canInsertTextAfter())
+    if (nodeFlankedByProvisionals) {
+      let target = sibling
+      // Skip empty separator paragraphs to reach the real target position
+      while (target && $isParagraphNode(target) && target.getTextContentSize() === 0) {
+        const beyond = isDown ? target.getNextSibling() : target.getPreviousSibling()
+        if (beyond) {
+          target = beyond
+        } else {
+          break
+        }
+      }
+      if (!$isListNode(target)) {
+        if (isDown) {
+          target.insertAfter(node)
+        } else {
+          target.insertBefore(node)
+        }
+        return
+      }
+      sibling = target
+    }
+
+    // When moving an empty paragraph adjacent to a decorator node (HR, image),
+    // swap the decorator over the paragraph instead. This prevents Lexical from
+    // re-inserting a separator paragraph (which makes the move appear to fail).
+    if ($isParagraphNode(node) && node.getTextContentSize() === 0 && $isDecoratorNode(sibling)) {
+      if (isDown) {
+        node.insertBefore(sibling)
+      } else {
+        node.insertAfter(sibling)
+      }
+      return
+    }
+
+    if ($isListNode(sibling)) {
+      if ($isListNode(node)) {
+        // List merging into adjacent list: extract items and insert as
+        // siblings at the boundary. Regular list items enter at the same
+        // level, not nested.
+        const items = [ ...node.getChildren() ]
+
+        if (isDown) {
+          const firstItem = this.#findFirstRealItem(sibling)
+          for (let i = items.length - 1; i >= 0; i--) {
+            if (firstItem) {
+              firstItem.insertBefore(items[i])
+            } else {
+              sibling.append(items[i])
+            }
+          }
+        } else {
+          for (const item of items) {
+            sibling.append(item)
+          }
+        }
+
+        node.remove()
+      } else {
+        // Non-list block entering a list: wrap in a ListItemNode and insert
+        // as a sibling at the list's top level (next to the first/last real
+        // item). A subsequent movement in the same direction will then nest
+        // via the normal #moveListItem path. This two-phase entry matches
+        // the multi-block group path (#moveGroupIntoList) and avoids
+        // yanking the user one nesting level deep on a single keypress.
+        const oldKey = node.getKey()
+        const listItem = $createListItemNode()
+        listItem.append(node)
+
+        const targetItem = isDown
+          ? this.#findFirstRealItem(sibling)
+          : this.#findLastRealItem(sibling)
+
+        if (targetItem) {
+          if (isDown) {
+            targetItem.insertBefore(listItem)
+          } else {
+            targetItem.insertAfter(listItem)
+          }
+        } else {
+          sibling.append(listItem)
+        }
+
+        // Track this as a movement-wrapped item — it drifted into a list
+        // via arrow movement, so it should auto-unwrap on the way out.
+        this.#wrappedOrigins.trackMovement(listItem)
+
+        // Update selection to track the wrapper ListItemNode.
+        // NOTE: listItem.getKey() here is only valid inside this update.
+        // Lexical's extension-class replacement (ListItemNode →
+        // EarlyEscapeListItemNode) runs during the commit phase and produces
+        // a fresh key, leaving the one we stored pointing at a dead node.
+        // Queue a resolution to walk up from the (stable) inner heading/para
+        // key after the update returns, so the next keypress sees a valid key.
+        const newKey = listItem.getKey()
+        if (this.#selectedBlockKeys.has(oldKey)) {
+          this.#selectedBlockKeys.delete(oldKey)
+          this.#selectedBlockKeys.add(newKey)
+          if (this.#anchorKey === oldKey) this.#anchorKey = newKey
+          if (this.#focusKey === oldKey) this.#focusKey = newKey
+        }
+        this.#pendingKeyResolutions.push({ stableInnerKey: oldKey, tentativeOuterKey: newKey })
+
+        // Inherit color from the parent list item if it has one
+        this.#inheritParentHighlight(listItem)
+      }
+    } else {
+      if (isDown) {
+        sibling.insertAfter(node)
+      } else {
+        sibling.insertBefore(node)
+      }
+    }
+  }
+
+  #findFirstRealItem(listNode) {
+    for (const child of listNode.getChildren()) {
+      if ($isListItemNode(child) && !$isStructuralWrapper(child)) {
+        return child
+      }
+    }
+    return null
+  }
+
+  #findLastRealItem(listNode) {
+    const children = listNode.getChildren()
+    for (let i = children.length - 1; i >= 0; i--) {
+      if ($isListItemNode(children[i]) && !$isStructuralWrapper(children[i])) {
+        return children[i]
+      }
+    }
+    return null
+  }
+
+  // Update selection tracking when a wrapper ListItemNode is unwrapped
+  // back to its standalone content node.
+  #updateKeyAfterUnwrap(oldKey, newKey) {
+    const wasMovementWrapped = this.#wrappedOrigins.hasMovementKey(oldKey)
+    this.#wrappedOrigins.untrack(oldKey)
+    if (wasMovementWrapped) this.#movementUnwrappedKeys.add(newKey)
+    if (this.#selectedBlockKeys.has(oldKey)) {
+      this.#selectedBlockKeys.delete(oldKey)
+      this.#selectedBlockKeys.add(newKey)
+    }
+    if (this.#anchorKey === oldKey) this.#anchorKey = newKey
+    if (this.#focusKey === oldKey) this.#focusKey = newKey
   }
 
   // Walk up from a node to find the highest ancestor that would become empty
@@ -2128,6 +4575,87 @@ export class BlockSelectionExtension extends LexxyExtension {
     }
 
     return target
+  }
+
+  // Walk up the tree from a parent node after its child was deleted,
+  // removing any empty containers: ListItemNode → ListNode → structural wrapper
+  #cleanupEmptyList(listNode) {
+    if (!$isListNode(listNode)) return
+
+    // Resolve the latest version — Lexical's copy-on-write creates new
+    // instances when the tree is mutated, so our reference may be stale.
+    const latest = $getNodeByKey(listNode.getKey())
+    if (!latest || !$isListNode(latest)) return
+    listNode = latest
+
+    // If the list has no parent, it was already removed
+    if (!listNode.getParent()) return
+
+    // Prune ONLY structural wrappers that became empty (no list children).
+    // Do NOT remove regular items with empty text — those may be user-created
+    // or the previous sibling bullet that happens to have no text.
+    for (const child of [ ...listNode.getChildren() ]) {
+      if ($isListItemNode(child) && $isStructuralWrapper(child)
+          && child.getChildren().every(c => $isListNode(c) && c.getChildrenSize() === 0)) {
+        child.remove()
+      }
+    }
+
+    // Clean up lists that are empty OR only contain empty structural wrappers.
+    // Use getTextContentSize to check ALL descendants (including nested wrappers
+    // that contain real content like headings) — countRealItems only checks
+    // direct children and misses content inside structural wrappers.
+    if (listNode.getTextContentSize() > 0) return
+
+    // Remove any leftover structural wrappers
+    for (const child of listNode.getChildren()) {
+      child.remove()
+    }
+
+    // If the list is inside a structural wrapper, destroy the wrapper
+    // (which takes the list with it). Otherwise just remove the list.
+    const parent = listNode.getParent()
+    if ($isListItemNode(parent) && $isStructuralWrapper(parent)) {
+      this.#forceDestroyWrapper(parent.getKey())
+    } else {
+      listNode.remove()
+    }
+  }
+
+  // Walk all lists in the document and merge adjacent wrappers at every level.
+  // Merge adjacent structural wrappers in a list. After outdent splits a list,
+  // re-indenting can leave separate wrappers that should be one. This combines
+  // them so parent→child selection traversal works correctly.
+  #mergeAdjacentWrappers(listNode) {
+    if (!$isListNode(listNode)) return
+    const latest = $getNodeByKey(listNode.getKey())
+    if (!latest || !$isListNode(latest)) return
+
+    const children = [ ...latest.getChildren() ]
+    for (let i = 0; i < children.length - 1; i++) {
+      const current = children[i]
+      const next = children[i + 1]
+      if (!$isListItemNode(current) || !$isListItemNode(next)) continue
+      if (!$isStructuralWrapper(current) || !$isStructuralWrapper(next)) continue
+
+      const currentList = current.getChildren().find(c => $isListNode(c))
+      const nextList = next.getChildren().find(c => $isListNode(c))
+      if (currentList && nextList) {
+        for (const child of [ ...nextList.getChildren() ]) {
+          currentList.append(child)
+        }
+        next.remove()
+      }
+    }
+  }
+
+  // Unconditionally destroy a structural wrapper ListItemNode and everything
+  // inside it (nested lists, placeholder items, etc.) by key.
+  #forceDestroyWrapper(wrapperKey) {
+    const wrapper = $getNodeByKey(wrapperKey)
+    if (!wrapper || !$isListItemNode(wrapper)) return
+    if (!wrapper.getParent()) return // already removed
+    wrapper.remove()
   }
 
   // -- Format/highlight command interception ----------------------------------
@@ -2197,6 +4725,354 @@ export class BlockSelectionExtension extends LexxyExtension {
     )
   }
 
+  // -- Highlight clear on Enter -----------------------------------------------
+
+  // Clear highlight color when Enter creates a new line. Skips when the slash
+  // menu is open (Enter selects a menu item, not a new line).
+  #registerHighlightClearOnEnter() {
+    const editorElement = this.editorElement
+    this.#cleanupFns.push(
+      this.editor.registerCommand(KEY_ENTER_COMMAND, () => {
+        if (editorElement.querySelector("lexxy-prompt[open]")) return false
+        setTimeout(() => this.#clearHighlightOnNewBlock(), 0)
+        return false
+      }, COMMAND_PRIORITY_CRITICAL)
+    )
+  }
+
+  #clearHighlightOnNewBlock() {
+    this.editor.update(() => {
+      const selection = $getSelection()
+      if (!$isRangeSelection(selection)) return
+
+      let anchor = selection.anchor.getNode()
+
+      if (!$isTextNode(anchor)) {
+        const firstChild = anchor.getFirstChild?.()
+        if ($isTextNode(firstChild)) {
+          anchor = firstChild
+        } else {
+          // No text node — clear selection style and ListItemNode textStyle
+          // so new text won't inherit highlight color.
+          const checkStyle = selection.style ||
+            ($isListItemNode(anchor) ? anchor.getTextStyle() : "")
+          if (checkStyle && extractHighlightFromCSS(checkStyle)) {
+            if (this.#shouldRetainHighlightFromParent(anchor, checkStyle)) {
+              // Retaining parent color — set the <li> element style so the
+              // bullet marker is colored immediately (the transform can't
+              // detect color from an empty item with no text nodes yet).
+              if ($isListItemNode(anchor)) {
+                const highlight = extractHighlightFromCSS(checkStyle)
+                if (highlight?.color) {
+                  anchor.setStyle(mergeHighlightIntoCSS(anchor.getStyle(), { color: highlight.color }))
+                }
+              }
+              return
+            }
+            const cleared = removeHighlightFromCSS(checkStyle) ?? ""
+            selection.setStyle(cleared)
+            if ($isListItemNode(anchor)) {
+              anchor.setTextStyle(removeHighlightFromCSS(anchor.getTextStyle()) ?? "")
+            }
+          }
+          // Always try to inherit parent color — handles cases where the new
+          // item has no highlight to clear (e.g., exiting a code block) but
+          // is nested under a colored parent.
+          this.#inheritFromParentListItem(anchor)
+          return
+        }
+      }
+
+      // eslint-disable-next-line no-misleading-character-class
+      const text = anchor.getTextContent().replace(/[\u200B\u200C\u200D\uFEFF]/g, "")
+      if (text.length > 0) return
+
+      const style = anchor.getStyle()
+      if (extractHighlightFromCSS(style)) {
+        // Has highlight — check if parent retains it
+        if (this.#shouldRetainHighlightFromParent(anchor, style)) {
+          let listItem = anchor.getParent()
+          while (listItem && !$isListItemNode(listItem)) listItem = listItem.getParent()
+          if (listItem) {
+            const highlight = extractHighlightFromCSS(style)
+            if (highlight?.color) {
+              listItem.setStyle(mergeHighlightIntoCSS(listItem.getStyle(), { color: highlight.color }))
+            }
+          }
+          return
+        }
+        const cleared = removeHighlightFromCSS(style)
+        anchor.setStyle(cleared ?? "")
+        selection.setStyle(cleared ?? "")
+      }
+
+      // Always try to inherit parent color after any clearing/checking.
+      this.#inheritFromParentListItem(anchor)
+    })
+  }
+
+  // Walk up from any node to find the containing ListItemNode and apply
+  // parent highlight inheritance.
+  #inheritFromParentListItem(node) {
+    let listItem = node
+    while (listItem && !$isListItemNode(listItem)) listItem = listItem.getParent()
+    if (listItem) this.#inheritParentHighlight(listItem)
+  }
+
+  // Pressing Enter inside a wrapped block (heading, table, etc. in a list item)
+  // creates a new empty list item below as a sibling — not a paragraph inside
+  // the same list item.
+  //
+  // Handles KEY_ENTER_COMMAND (not INSERT_PARAGRAPH_COMMAND) at CRITICAL priority.
+  // Calls event.preventDefault() to stop the browser from firing beforeinput,
+  // then defers node creation to a queueMicrotask — a clean, separate update
+  // cycle. This avoids two problems:
+  //   1. KEY_ENTER_COMMAND runs nested inside KEY_DOWN_COMMAND's $beginUpdate,
+  //      so creating nodes here would have their selection invalidated by
+  //      post-transform validation.
+  //   2. INSERT_PARAGRAPH_COMMAND handlers that modify nodes can leave the
+  //      committed state with an invalid selection, causing the NEXT keydown's
+  //      $beginUpdate to throw "selection has been lost."
+  //
+  // Must be registered BEFORE #registerHighlightClearOnEnter so that returning
+  // true here prevents the highlight clear setTimeout from being scheduled.
+  #registerEnterOnWrappedBlock() {
+    this.#cleanupFns.push(
+      this.editor.registerCommand(KEY_ENTER_COMMAND, (event) => {
+        // Don't intercept Enter when a prompt menu (slash commands, turn-into,
+        // etc.) or block actions menu is open — Enter selects the menu item.
+        // Option+Enter falls through to Lexical's default (paragraph inside the LI).
+        if (this.editorElement.hasOpenPrompt) return false
+        if (event.altKey) return false
+
+        const selection = $getSelection()
+        if (!$isRangeSelection(selection)) return false
+
+        // Walk up to find the containing list item, but bail if we're
+        // inside a code block or table (they handle Enter internally).
+        // Track an enclosing QuoteNode along the way — Enter inside a
+        // wrapped blockquote takes a different path (multi-line editing
+        // inside the quote) than Enter inside other wrapped block types.
+        let current = selection.anchor.getNode()
+        let listItem = null
+        let containingQuote = null
+        while (current) {
+          if ($isCodeNode(current)) return false
+          if ($isElementNode(current) && current.getType()?.includes("table")) return false
+          if ($isQuoteNode(current) && !containingQuote) containingQuote = current
+          if ($isListItemNode(current)) { listItem = current; break }
+          current = current.getParent()
+        }
+        if (!listItem) return false
+
+        // Only act on wrapped blocks (heading, quote, etc. in a list item)
+        if (!this.#wrappedOrigins.isWrapped(listItem)) return false
+
+        // Wrapped-blockquote: blockquotes are multi-paragraph containers, so
+        // Enter should add a new paragraph INSIDE the quote, not jump out to
+        // a new sibling LI. Defer to Lexical's default for the first Enter.
+        // The exit happens on the second Enter, when the cursor sits in an
+        // empty paragraph at the end of the quote: remove that empty
+        // paragraph and create a new LI sibling so the user lands cleanly
+        // outside both the quote and its host LI (Notion-style).
+        if (containingQuote) {
+          // Find the quote's direct block child that contains the selection
+          let blockChild = selection.anchor.getNode()
+          while (blockChild && blockChild.getParent()?.getKey() !== containingQuote.getKey()) {
+            blockChild = blockChild.getParent()
+          }
+          const isEmptyLast = blockChild
+            && $isParagraphNode(blockChild)
+            && blockChild.getTextContentSize() === 0
+            && blockChild.getKey() === containingQuote.getLastChild()?.getKey()
+
+          if (!isEmptyLast) return false // let Lexical add a new paragraph inside the quote
+
+          event.preventDefault()
+          const listItemKey = listItem.getKey()
+          const emptyParaKey = blockChild.getKey()
+          queueMicrotask(() => {
+            this.editor.update(() => {
+              const empty = $getNodeByKey(emptyParaKey)
+              if (empty) empty.remove()
+              const li = $getNodeByKey(listItemKey)
+              if (!li || !$isListItemNode(li)) return
+
+              // Land at root, after the whole list. A sibling list item would
+              // still be inside the list, so the caret would sit on a fresh
+              // bullet and need a third Enter to actually get out — which is
+              // not what "escape the quote" means to someone holding Enter.
+              const anchor = this.#getOwnStructuralWrapper(li) || li
+              const list = li.getParent()
+              const paragraph = $createParagraphNode()
+
+              if ($isListNode(list)) list.insertAfter(paragraph)
+              else anchor.insertAfter(paragraph)
+
+              paragraph.select()
+            })
+          })
+          return true
+        }
+
+        // Prevent browser from firing beforeinput/insertParagraph
+        event.preventDefault()
+
+        // Save key for deferred node creation — don't create nodes here
+        // because we're nested inside KEY_DOWN_COMMAND's $beginUpdate.
+        const listItemKey = listItem.getKey()
+
+        queueMicrotask(() => {
+          this.editor.update(() => {
+            const li = $getNodeByKey(listItemKey)
+            if (!li || !$isListItemNode(li)) return
+
+            // Create a bare ListItemNode — no ParagraphNode wrapper.
+            // Lexical's list model expects inline content directly in list
+            // items; ParagraphNode children get stripped by transforms.
+            const newItem = $createListItemNode()
+
+            // Insert after the structural wrapper if one exists (so we don't
+            // break the wrapped item ↔ children relationship), otherwise
+            // insert directly after the list item.
+            const ownWrapper = this.#getOwnStructuralWrapper(li)
+            if (ownWrapper) {
+              ownWrapper.insertAfter(newItem)
+            } else {
+              li.insertAfter(newItem)
+            }
+
+            newItem.select()
+          })
+        })
+
+        return true // consume — prevent highlight clear and default Enter
+      }, COMMAND_PRIORITY_CRITICAL)
+    )
+  }
+
+  // After indent, if the new parent is uniformly highlighted, apply its color
+  // to the indented node so children inherit their parent's color.
+  #inheritParentHighlight(node) {
+    const parent = node.getParent()
+    if (!$isListNode(parent)) return
+
+    // Find the text item that "owns" this nested list (the item before the
+    // structural wrapper that contains this list)
+    const wrapper = parent.getParent()
+    if (!$isListItemNode(wrapper)) return
+    const textItem = wrapper.getPreviousSibling()
+    if (!textItem || !$isListItemNode(textItem)) return
+
+    // Check if the parent item has highlight color. Compare only the
+    // highlight properties (color/background-color), not full style strings,
+    // so bold/italic/etc. differences don't prevent inheritance.
+    const textNodes = []
+    function collectText(n) {
+      if ($isTextNode(n)) textNodes.push(n)
+      else if (n.getChildren) n.getChildren().forEach(collectText)
+    }
+    textItem.getChildren().forEach(c => { if (!$isListNode(c)) collectText(c) })
+
+    if (textNodes.length === 0) return
+    const rawStyle = textNodes[0].getStyle()
+    // Parse highlight properties directly from the raw CSS string.
+    // getStyleObjectFromCSS can fail to parse var() values in some build
+    // configurations, so we extract color/background-color manually.
+    const firstHighlight = extractHighlightFromCSS(rawStyle)
+    if (!firstHighlight) return
+
+    // Verify all parent text nodes share the same highlight colors
+    const allMatch = textNodes.every(t => {
+      const h = extractHighlightFromCSS(t.getStyle())
+      return h &&
+        (h.color || "") === (firstHighlight.color || "") &&
+        (h["background-color"] || "") === (firstHighlight["background-color"] || "")
+    })
+    if (!allMatch) return
+
+    // Apply the parent's color to existing text nodes in the child
+    const childTextNodes = this.#getAllTextNodesForItem(node)
+
+    for (const textNode of childTextNodes) {
+      const newStyle = mergeHighlightIntoCSS(textNode.getStyle(), firstHighlight)
+      textNode.setStyle(newStyle)
+    }
+
+    // Always set the ListItemNode text style and selection style so that
+    // continued typing inherits the parent's color. The bullet marker color
+    // is handled by the #registerBulletMarkerColorSync transform.
+    if ($isListItemNode(node)) {
+      node.setTextStyle(mergeHighlightIntoCSS(node.getTextStyle(), firstHighlight))
+    }
+    const selection = $getSelection()
+    if ($isRangeSelection(selection)) {
+      selection.setStyle(mergeHighlightIntoCSS(selection.style, firstHighlight))
+    }
+  }
+
+  // Public: apply parent highlight inheritance to a node after drop.
+  inheritParentHighlight(nodeKey) {
+    this.editor.update(() => {
+      const node = $getNodeByKey(nodeKey)
+      if (node && $isListItemNode(node)) {
+        this.#inheritParentHighlight(node)
+      }
+    })
+  }
+
+  // When a highlight color is applied to a parent list item, propagate it to
+  // all children in the structural wrapper so the whole subtree matches.
+  #registerHighlightPropagation() {
+    this.#cleanupFns.push(
+      this.editor.registerCommand(TOGGLE_HIGHLIGHT_COMMAND, (styles) => {
+        // Let the highlight command apply first, then propagate
+        setTimeout(() => this.#propagateHighlightToChildren(styles), 0)
+        return false // don't consume — let the highlight extension handle it
+      }, COMMAND_PRIORITY_CRITICAL)
+    )
+  }
+
+  #propagateHighlightToChildren(styles) {
+    this.editor.update(() => {
+      const selection = $getSelection()
+      if (!$isRangeSelection(selection)) return
+
+      // Find the list item containing the selection
+      const listItem = getListItemNode(selection.anchor.getNode())
+      if (!listItem) return
+
+      // Check if this item has children (structural wrapper)
+      const wrapper = this.#getOwnStructuralWrapper(listItem)
+      if (!wrapper) return
+
+      // Check if the ENTIRE parent item is uniformly this color
+      // (not just a partial selection)
+      const parentTextNodes = []
+      listItem.getChildren().forEach(c => {
+        if (!$isListNode(c)) this.#collectTextNodes(c, parentTextNodes)
+      })
+      if (parentTextNodes.length === 0) return
+
+      const parentStyle = parentTextNodes[0].getStyle()
+      if (!parentTextNodes.every(t => t.getStyle() === parentStyle)) return
+
+      // Apply the same color to all descendant text nodes
+      const childTextNodes = []
+      this.#collectAllDescendantTextNodes(wrapper, childTextNodes)
+      const parentStyles = getStyleObjectFromCSS(parentStyle)
+
+      for (const textNode of childTextNodes) {
+        const existing = getStyleObjectFromCSS(textNode.getStyle() || "")
+        if (parentStyles.color) existing.color = parentStyles.color
+        else delete existing.color
+        if (parentStyles["background-color"]) existing["background-color"] = parentStyles["background-color"]
+        else delete existing["background-color"]
+        textNode.setStyle(getCSSFromStyleObject(existing))
+      }
+    })
+  }
+
   // Collect all text nodes for a block item, including any children carried
   // by its structural wrapper. Skips code blocks (they have their own syntax
   // colors). This is the primary entry point — use instead of calling
@@ -2225,7 +5101,403 @@ export class BlockSelectionExtension extends LexxyExtension {
     }
   }
 
+  // After keyboard move: if the node is now inside a uniformly highlighted
+  // parent, inherit the color (saving the original). If moved OUT of a
+  // highlighted parent, restore the original color.
+  #applyOrRestoreParentHighlight(node) {
+    const parentColor = this.#getParentHighlight(node)
+
+    if (parentColor) {
+      // Entering a highlighted parent — save original and apply parent color
+      // to node AND all its descendants
+      const textNodes = this.#getAllTextNodesForItem(node)
+      for (const t of textNodes) {
+        const key = t.getKey()
+        if (!this.#savedHighlightStyles.has(key)) {
+          this.#savedHighlightStyles.set(key, t.getStyle() || "")
+        }
+        const existing = getStyleObjectFromCSS(t.getStyle() || "")
+        const parentStyles = getStyleObjectFromCSS(parentColor)
+        if (parentStyles.color) existing.color = parentStyles.color
+        if (parentStyles["background-color"]) existing["background-color"] = parentStyles["background-color"]
+        t.setStyle(getCSSFromStyleObject(existing))
+      }
+    } else {
+      // No highlighted parent — restore ONLY styles that were changed by
+      // inheritance (saved in the map). Items that had their own color
+      // before being moved are not in the map, so they keep their color.
+      const textNodes = this.#getAllTextNodesForItem(node)
+      for (const t of textNodes) {
+        const key = t.getKey()
+        if (this.#savedHighlightStyles.has(key)) {
+          t.setStyle(this.#savedHighlightStyles.get(key))
+          this.#savedHighlightStyles.delete(key)
+        }
+      }
+    }
+  }
+
+  // Check if the node is inside a uniformly highlighted ancestor.
+  // Walks up through structural wrappers to find the nearest content item
+  // with highlight styles. Skips code blocks (they don't carry color).
+  // Returns the style string if found, null otherwise.
+  //
+  // maxLevels controls how far up the tree to look:
+  //   Infinity (default) — walk all ancestors until a match or root
+  //   1                  — only check the immediate parent
+  #getParentHighlight(node, maxLevels = Infinity) {
+    let currentList = node.getParent()
+    if (!$isListNode(currentList) && $isListItemNode(node)) currentList = node.getParent()
+    let level = 0
+
+    while ($isListNode(currentList) && level < maxLevels) {
+      level++
+      const wrapper = currentList.getParent()
+      if (!$isListItemNode(wrapper)) break
+
+      const textItem = wrapper.getPreviousSibling()
+      if (!textItem || !$isListItemNode(textItem)) break
+
+      // Collect text nodes from the parent item (skipping nested lists)
+      const textNodes = []
+      textItem.getChildren().forEach(c => { if (!$isListNode(c)) this.#collectTextNodes(c, textNodes) })
+
+      if (textNodes.length > 0) {
+        const style = textNodes[0].getStyle()
+        if (!style || !hasHighlightStyles(style)) return null
+
+        // Verify all parent text nodes share the same highlight
+        const allMatch = textNodes.every(t => this.#highlightColorsMatch(style, t.getStyle()))
+        return allMatch ? style : null
+      }
+
+      // No text nodes (code block or empty) — walk up to grandparent
+      currentList = wrapper.getParent()
+    }
+
+    return null
+  }
+
+  #highlightColorsMatch(style1, style2) {
+    const s1 = extractHighlightFromCSS(style1) || {}
+    const s2 = extractHighlightFromCSS(style2) || {}
+    return (s1.color || "") === (s2.color || "") &&
+      (s1["background-color"] || "") === (s2["background-color"] || "")
+  }
+
+  // Check if a node is inside a list item whose immediate parent has the
+  // same highlight color — if so, Enter should retain the color.
+  #shouldRetainHighlightFromParent(node, currentStyle) {
+    const listItem = getListItemNode(node)
+    if (!listItem) return false
+    const parentColor = this.#getParentHighlight(listItem, 1)
+    return parentColor !== null && this.#highlightColorsMatch(currentStyle, parentColor)
+  }
+
+  // -- Wrapped block indent/outdent -------------------------------------------
+
+  // When Tab/Shift+Tab fires inside a wrapped block (heading, blockquote, etc.
+  // that was moved into a list), Lexical's default handler indents the CONTENT
+  // (e.g., adds indent to the heading). Instead, move the entire list item —
+  // the same as nesting/promoting a regular list item.
+  // In normal mode, intercept Tab only for wrapped blocks (headings, blockquotes,
+  // etc.) — Lexical's default handler adds padding to the content instead of
+  // nesting the list item. Regular items use Lexical's default re-parenting.
+  #registerWrappedBlockIndentHandler() {
+    const handleIndent = (isOutdent) => {
+      if (this.#mode === "block-select") return false
+
+      const selection = $getSelection()
+      if (!$isRangeSelection(selection)) return false
+
+      const anchorNode = selection.anchor.getNode()
+      let current = anchorNode
+      while (current) {
+        if ($isListItemNode(current)) {
+          const children = current.getChildren()
+          const hasNonTextBlock = children.some(c =>
+            $isElementNode(c) && !$isListNode(c) && !$isParagraphNode(c)
+          )
+          if (hasNonTextBlock) {
+            let result
+            if (isOutdent) {
+              result = this.#outdentWrappedBlock(current, false)
+            } else {
+              result = this.#indentWrappedBlock(current, false)
+            }
+            if (result) {
+              // Double-RAF: first waits for Lexical's DOM reconciliation,
+              // second ensures layout is computed before repositioning
+              requestAnimationFrame(() => {
+                requestAnimationFrame(() => {
+
+                })
+              })
+            }
+            return result
+          }
+          break
+        }
+        current = current.getParent()
+      }
+      return false
+    }
+
+    // Schedule handle reposition after indent/outdent. These may not run if
+    // the Lexical extension's CRITICAL handler consumes first, but the wrapped
+    // block handler at HIGH also schedules repositioning as a fallback.
+    // eslint-disable-next-line func-style
+    const scheduleReposition = () => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+
+        })
+      })
+      return false
+    }
+
+    this.#cleanupFns.push(
+      this.editor.registerCommand(INDENT_CONTENT_COMMAND, scheduleReposition, COMMAND_PRIORITY_CRITICAL),
+      this.editor.registerCommand(OUTDENT_CONTENT_COMMAND, scheduleReposition, COMMAND_PRIORITY_CRITICAL),
+      this.editor.registerCommand(INDENT_CONTENT_COMMAND, () => handleIndent(false), COMMAND_PRIORITY_HIGH),
+      this.editor.registerCommand(OUTDENT_CONTENT_COMMAND, () => handleIndent(true), COMMAND_PRIORITY_HIGH),
+      // Schedule highlight inheritance on Tab indent. Hooks into KEY_TAB_COMMAND
+      // at HIGH (before the command_dispatcher at NORMAL) because
+      // INDENT_CONTENT_COMMAND handlers at CRITICAL/HIGH don't reliably run —
+      // the Lexical extension's own CRITICAL handler may consume the command first.
+      this.editor.registerCommand(KEY_TAB_COMMAND, (event) => {
+        if (!event.shiftKey) {
+          setTimeout(() => {
+            this.editor.update(() => {
+              const selection = $getSelection()
+              if (!$isRangeSelection(selection)) return
+              const listItem = getListItemNode(selection.anchor.getNode())
+              if (listItem) this.#inheritParentHighlight(listItem)
+            })
+          }, 0)
+        }
+        return false
+      }, COMMAND_PRIORITY_HIGH),
+    )
+  }
+
   static MAX_NESTING_DEPTH = 10
+
+  // Count how many ListNode ancestors a node has (= its nesting depth).
+  // Indent: nest the wrapped block under its previous sibling (same visual position).
+  // carryChildren: true = move structural wrapper with node (block-select mode),
+  //                false = leave children behind to be re-parented (normal mode).
+  // Returns true if indent was performed, false if no previous sibling found
+  #indentWrappedBlock(node, carryChildren = true) {
+    const parent = node.getParent()
+    if (!$isListNode(parent)) return false
+
+    // Find the previous content sibling (skip structural wrappers)
+    let prev = node.getPreviousSibling()
+    while (prev && $isListItemNode(prev) && $isStructuralWrapper(prev)) {
+      prev = prev.getPreviousSibling()
+    }
+    // Capture the node's own children wrapper before moving
+    const ownWrapper = carryChildren ? this.#getOwnStructuralWrapper(node) : null
+
+    if (!prev || !$isListItemNode(prev)) {
+      // No previous sibling — wrap in a structural wrapper (invisible, no text
+      // content) to create deeper nesting. Matches Lexical's approach where
+      // intermediate wrappers are hidden by CSS.
+      const nestedList = $createListNode(parent.getListType())
+      const wrapper = $createListItemNode()
+      wrapper.append(nestedList)
+      node.insertBefore(wrapper)
+      nestedList.append(node)
+      if (ownWrapper) node.insertAfter(ownWrapper)
+      // Merge adjacent wrappers at the parent level
+      this.#mergeAdjacentWrappers(parent)
+      this.#inheritParentHighlight(node)
+      return true
+    }
+
+    // Find or create the previous sibling's nested list
+    let nestedList = null
+    const wrapperCandidate = prev.getNextSibling()
+    if (wrapperCandidate && $isListItemNode(wrapperCandidate)
+        && $isStructuralWrapper(wrapperCandidate)
+        && !wrapperCandidate.is(node)) {
+      nestedList = wrapperCandidate.getChildren().find(c => $isListNode(c))
+    }
+
+    if (!nestedList) {
+      nestedList = $createListNode(parent.getListType())
+      const wrapper = $createListItemNode()
+      wrapper.append(nestedList)
+      prev.insertAfter(wrapper)
+    }
+
+    // Append to the end of the nested list (stays at same visual position)
+    nestedList.append(node)
+    if (ownWrapper) node.insertAfter(ownWrapper)
+    // Merge adjacent structural wrappers at both levels
+    this.#mergeAdjacentWrappers(nestedList)
+    this.#mergeAdjacentWrappers(parent)
+    this.#inheritParentHighlight(node)
+    return true
+  }
+
+  // Outdent: promote the wrapped block to its parent list (same visual position).
+  // Splits the nested list if the node is in the middle — items before stay in
+  // the original wrapper, items after go into a new wrapper.
+  // carryChildren: true = move structural wrapper with node (block-select mode),
+  //                false = leave children behind (normal mode).
+  // Returns true if outdent was performed
+  #outdentWrappedBlock(node, carryChildren = true, carryTrailing = true) {
+    const currentList = node.getParent()
+    if (!$isListNode(currentList)) return false
+
+    const structuralWrapper = currentList.getParent()
+    if (!$isListItemNode(structuralWrapper) || !$isStructuralWrapper(structuralWrapper)) return false
+
+    // Capture trailing siblings (items after the node in the nested list)
+    const ownWrapper = carryChildren ? this.#getOwnStructuralWrapper(node) : null
+    const trailingSiblings = []
+    if (carryTrailing) {
+      let sib = (ownWrapper || node).getNextSibling()
+      while (sib) {
+        trailingSiblings.push(sib)
+        sib = sib.getNextSibling()
+      }
+    }
+
+    // Insert the node after the structural wrapper in the parent list
+    structuralWrapper.insertAfter(node)
+    if (ownWrapper) node.insertAfter(ownWrapper)
+
+    // If there were trailing siblings, move them into a new wrapper after the node
+    if (trailingSiblings.length > 0) {
+      const insertAfter = ownWrapper || node
+      const newList = $createListNode(currentList.getListType())
+      const newWrapper = $createListItemNode()
+      newWrapper.append(newList)
+      insertAfter.insertAfter(newWrapper)
+      for (const trailing of trailingSiblings) {
+        newList.append(trailing)
+      }
+    }
+
+    // Clean up if the original nested list is now empty
+    this.#cleanupEmptyList(currentList)
+    // Merge adjacent structural wrappers in the parent list
+    const parentList = node.getParent()
+    if ($isListNode(parentList)) this.#mergeAdjacentWrappers(parentList)
+    return true
+  }
+
+  // Flatten the children of a list item by one nesting level.
+  // Promotes all items from the node's structural wrapper to be siblings
+  // in the parent list, immediately after the node. Each press of
+  // Shift+Tab removes one level of nesting until the list is fully flat.
+  #flattenChildrenOneLevel(node) {
+    const ownWrapper = this.#getOwnStructuralWrapper(node)
+    if (!ownWrapper) return
+
+    const nestedList = ownWrapper.getChildren().find(c => $isListNode(c))
+    if (!nestedList) return
+
+    // Move all items (content + their structural wrappers) from the nested
+    // list to after the structural wrapper in the parent list. Moving as a
+    // group preserves parent→child wrapper relationships within the items.
+    const items = [ ...nestedList.getChildren() ]
+    let insertAfter = ownWrapper
+    for (const item of items) {
+      insertAfter.insertAfter(item)
+      insertAfter = item
+    }
+
+    // Remove the now-empty structural wrapper
+    ownWrapper.remove()
+  }
+
+  // Extract wrapped items from their lists in place. Each wrapped item is
+  // unwrapped to its original block type and the list splits around it,
+  // leaving regular bullets in naturally-formed list segments.
+  #extractWrappedItemsInPlace(exitGroup) {
+    for (const { node, wrapper: ownWrapper } of exitGroup) {
+      const currentList = node.getParent()
+      if (!$isListNode(currentList)) continue
+
+      const listType = currentList.getListType()
+
+      // Collect trailing siblings (everything after this item and its wrapper)
+      const startAfter = ownWrapper || node
+      const trailing = []
+      let sib = startAfter.getNextSibling()
+      while (sib) {
+        trailing.push(sib)
+        sib = sib.getNextSibling()
+      }
+
+      // Handle children (structural wrapper with nested items)
+      let childrenList = null
+      if (ownWrapper) {
+        const innerList = ownWrapper.getChildren().find(c => $isListNode(c))
+        if (innerList) {
+          innerList.remove()
+          childrenList = innerList
+        }
+        ownWrapper.remove()
+      }
+
+      // Extract the wrapped content back to its original block type.
+      // #extractWrappedContent leaves the (now empty) listItem in place with
+      // preserveEmptyParent=true, so currentList still has its parent below.
+      const extracted = this.#extractWrappedContent(node)
+      if (!extracted) continue
+
+      // Place extracted content and any trailing items FIRST, while
+      // currentList still has its parent. Removing the empty listItem before
+      // these inserts can trigger Lexical's !canBeEmpty cleanup cascade on
+      // the ancestor list, detaching currentList (Lexical error #66).
+      currentList.insertAfter(extracted)
+      if (childrenList) extracted.insertAfter(childrenList)
+
+      // Move trailing items to a new list after the extracted content
+      if (trailing.length > 0) {
+        const insertAfterNode = childrenList || extracted
+        const newList = $createListNode(listType)
+        insertAfterNode.insertAfter(newList)
+        for (const t of trailing) {
+          newList.append(t)
+        }
+      }
+
+      // Now remove the empty wrapper. #cleanupEmptyList tolerates a list that
+      // Lexical already auto-removed as part of the cascade.
+      const nodeKey = node.getKey()
+      node.remove()
+      this.#cleanupEmptyList(currentList)
+      this.#updateKeyAfterUnwrap(nodeKey, extracted.getKey())
+    }
+  }
+
+  // Unwrap a blockquote that contains a single non-text block (decorator,
+  // HR, attachment, code, table). Replaces the blockquote with its content,
+  // promoting the wrapped element to the blockquote's former position.
+  // Triggered by Shift+Tab in block-select mode on a quoted decorator —
+  // there's no "Turn into Text" path for decorators, so this is the only
+  // way to remove the quote wrapper without destroying the content.
+  #unwrapQuoteIfWrappingNonText(quote) {
+    const children = quote.getChildren()
+    if (children.length !== 1) return
+    const child = children[0]
+    const isNonTextBlock = ($isElementNode(child) || $isDecoratorNode(child))
+      && !$isListNode(child) && !$isParagraphNode(child)
+    if (!isNonTextBlock) return
+
+    const oldKey = quote.getKey()
+    // Detach the child, then replace the quote with it so the child lands
+    // at the quote's former root position.
+    child.remove(true)
+    quote.replace(child)
+    this.#updateKeyAfterUnwrap(oldKey, child.getKey())
+  }
 
   // -- Click handling ---------------------------------------------------------
 
