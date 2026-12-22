@@ -61,6 +61,27 @@ test.describe("Selection shortcuts", () => {
     await assertEditorHtml(editor, "<p>Hello <strong>everyone</strong></p>")
   })
 
+  test("the inline menu scrolls only when space is limited and expands again on resize", async ({ page }) => {
+    await page.setViewportSize({ width: 900, height: 900 })
+    const selection = await page.evaluate(() => window.getSelection().getRangeAt(0).getBoundingClientRect().toJSON())
+    await page.keyboard.press("Control+/")
+    const menu = page.getByRole("menu", { name: "Text formatting" })
+    const panel = menu.locator("[data-panel=main]")
+    const overflow = () => panel.evaluate(element => element.scrollHeight - element.clientHeight)
+    await expect(menu).toBeFocused()
+    expect(await overflow()).toBe(0)
+
+    await page.setViewportSize({ width: 900, height: 240 })
+    await expect.poll(overflow).toBeGreaterThan(0)
+    await expect.poll(async () => (await panel.boundingBox()).x).toBeGreaterThanOrEqual(selection.right)
+    await page.keyboard.press("End")
+    await expect(menu.getByText("Clear formatting")).toBeInViewport({ ratio: 0.99 })
+
+    await page.setViewportSize({ width: 900, height: 900 })
+    await expect.poll(overflow).toBe(0)
+    await expect(panel).toBeInViewport({ ratio: 0.99 })
+  })
+
   test("keyboard formatting applies only to the selected text", async ({ page, editor }) => {
     await page.keyboard.press("Control+/")
     await page.keyboard.press("ArrowDown")

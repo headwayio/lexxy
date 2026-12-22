@@ -480,6 +480,16 @@ export class BlockActionsMenu extends HTMLElement {
     if (top + menuHeight > window.innerHeight - VIEWPORT_PADDING) {
       top = anchorRect.top - menuHeight - 4
     }
+    // A tall palette may fit the viewport but neither side vertically.
+    // Keep the selection visible by placing the panel beside it if possible.
+    if (top < VIEWPORT_PADDING && this.hasAttribute("data-selection-menu")) {
+      if (anchorRect.right + 4 + menuWidth <= window.innerWidth - VIEWPORT_PADDING) {
+        left = anchorRect.right + 4
+      } else if (anchorRect.left - 4 - menuWidth >= VIEWPORT_PADDING) {
+        left = anchorRect.left - 4 - menuWidth
+      }
+      top = Math.min(anchorRect.top, window.innerHeight - menuHeight - VIEWPORT_PADDING)
+    }
     if (left < VIEWPORT_PADDING) left = VIEWPORT_PADDING
     if (top < VIEWPORT_PADDING) top = VIEWPORT_PADDING
 
@@ -629,11 +639,6 @@ export class BlockActionsMenu extends HTMLElement {
       panel.style.left = `${left}px`
     }
 
-    // Reset positioning so we can measure the flyout's natural height
-    panel.style.top = ""
-    panel.style.bottom = ""
-    panel.style.maxHeight = ""
-
     const flyoutHeight = panel.offsetHeight
 
     // Default: align top of flyout with the trigger row
@@ -650,12 +655,6 @@ export class BlockActionsMenu extends HTMLElement {
     }
 
     panel.style.top = `${topOffset}px`
-    panel.style.bottom = ""
-
-    // Cap max-height to available viewport space from the final top position
-    const finalTop = mainRect.top + topOffset
-    const availableHeight = window.innerHeight - finalTop - VIEWPORT_PADDING
-    panel.style.maxHeight = `${availableHeight}px`
   }
 
   #closeAllSubmenus() {

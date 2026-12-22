@@ -441,6 +441,54 @@
   padding-inline-start: var(--lexxy-block-handle-gutter);
 }
 
+/* Align the first visible line or block edge with the handle gutter.
+   The placeholder and the empty paragraph must share the same baseline. */
+lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__content {
+  padding-block-start: var(--lexxy-block-handle-gutter);
+
+  /* Mixed lists normally add space between items, including before the first. */
+  > :is(ul, ol):first-child > li:first-child {
+    margin-block-start: 0;
+  }
+
+  /* Subtract half the leading using the first line's own font metrics. */
+  &::before,
+  > :first-child:is(h1, h2, h3, h4, h5, h6),
+  > p:first-child:not(.hidden):not(:has(> figure)),
+  > :is(ul, ol):first-child > li:first-child:not(:has(> :is(
+    h1, h2, h3, h4, h5, h6, figure, blockquote, pre, code[data-language], .lexxy-content__table-wrapper
+  ))),
+  > :is(ul, ol):first-child > li:first-child > :is(h1, h2, h3, h4, h5, h6) {
+    margin-block-start: calc((1cap - 1lh) / 2);
+  }
+
+  /* Lexical inserts a half-character caret target before some decorators. */
+  > p.provisional-paragraph.hidden:first-child {
+    margin-block-start: -0.5ch;
+  }
+
+  /* A saved divider can be wrapped in a paragraph or a list item. */
+  > :nth-child(1 of :not(.hidden)).horizontal-divider,
+  > p:first-child > .horizontal-divider,
+  > :is(ul, ol):first-child > li:first-child > .horizontal-divider {
+    margin-block-start: -4px;
+  }
+
+  > :nth-child(1 of :not(.hidden)) {
+    &.lexxy-content__table-wrapper > table {
+      margin-block-start: 0;
+    }
+
+    &.attachment {
+      margin-block-start: calc(-1 * var(--lexxy-attachment-gap));
+    }
+
+    &.attachment-gallery {
+      margin-block-start: calc(-1ch - var(--lexxy-attachment-gallery-gap));
+    }
+  }
+}
+
 :where(.lexxy-editor__content) {
   /* Strikethrough + underline combination */
   s u, u s {
@@ -2534,19 +2582,16 @@ lexxy-block-actions[data-selection-menu] {
   background: transparent;
 }
 
-lexxy-block-actions[data-selection-menu] [data-panel="main"] {
-  box-sizing: border-box;
-  max-height: min(320px, calc(100vh - 32px));
-}
-
 .lexxy-block-actions__panel {
+  box-sizing: border-box;
   background: var(--lexxy-color-surface, var(--lexxy-color-canvas, #fff));
   border: 1px solid var(--lexxy-color-ink-lighter, #e5e7eb);
   border-radius: 8px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.08);
   padding: 4px;
   min-width: 200px;
-  max-height: 320px;
+  /* Leave the same 8px per edge as the menu positioning code. */
+  max-height: calc(100dvh - 16px);
   overflow-y: auto;
 }
 

@@ -71,7 +71,8 @@ export class EditorHandle {
   }
 
   async select(text) {
-    await this.#ensureFirstInteraction()
+    // A center click can select a divider or attachment instead of the text.
+    await this.focus()
     await this.content.evaluate((el, t) => {
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
       let node
