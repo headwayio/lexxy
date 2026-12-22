@@ -4,6 +4,8 @@ const global = new Configuration({
   attachmentTagName: "action-text-attachment",
   attachmentContentTypeNamespace: "actiontext",
   authenticatedUploads: false,
+  previewModal: false,
+  attachmentActions: false,
   extensions: [],
   sanitizer: { attachmentContent: {} }
 })
