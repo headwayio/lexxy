@@ -2,6 +2,7 @@
 
 :where(lexxy-editor) {
   --lexxy-editor-padding: 1ch;
+  --lexxy-code-block-radius: 10px;
   --lexxy-editor-rows: 8lh;
   /* eslint-disable-next-line css/no-invalid-properties */
   @supports (min-block-size: attr(rows lh)) {
@@ -411,6 +412,40 @@
      invalidating ancestor-dependent selectors and sibling layout elsewhere
      in the editor. */
   contain: layout style;
+
+  /* Code blocks in editor */
+  code, pre {
+    background-color: var(--lexxy-color-code-bg, var(--lexxy-color-ink-lightest));
+    border-radius: var(--lexxy-radius);
+    color: var(--lexxy-color-code-text, var(--lexxy-color-ink));
+    font-family: var(--lexxy-font-mono);
+    font-size: 0.9em;
+    padding: 0.25ch 0.5ch;
+
+    &:is(pre),
+    &[data-language] {
+      border-radius: var(--lexxy-code-block-radius);
+      display: block;
+      hyphens: none;
+      margin-block: 0 var(--lexxy-content-margin, 1rem);
+      overflow-x: auto;
+      padding: 36px 22px;
+      tab-size: var(--lexxy-code-tab-size, 2);
+      text-wrap: nowrap;
+      white-space: pre;
+      word-break: break-word;
+    }
+  }
+
+  /* Syntax highlighting token colors */
+  .code-token__attr { color: var(--lexxy-color-code-token-att); }
+  .code-token__property { color: var(--lexxy-color-code-token-property); }
+  .code-token__selector { color: var(--lexxy-color-code-token-selector); }
+  .code-token__comment { color: var(--lexxy-color-code-token-comment); font-style: italic; }
+  .code-token__operator { color: var(--lexxy-color-code-token-operator); }
+  .code-token__function { color: var(--lexxy-color-code-token-function); }
+  .code-token__variable { color: var(--lexxy-color-code-token-variable); }
+  .code-token__punctuation { color: var(--lexxy-color-code-token-punctuation); }
 }
 
 :where(.lexxy-editor--drag-over) {
@@ -1084,6 +1119,22 @@
 
   &:is(lexxy-code-language-picker) {
     inset-inline-end: var(--lexxy-editor-padding);
+
+    &:not([hidden]) {
+      align-items: center;
+      display: flex;
+    }
+
+    .lexxy-code-copy-button {
+      border-radius: var(--lexxy-radius);
+      color: var(--lexxy-color-ink-light);
+      padding: 0.3ch;
+
+      &:hover {
+        background: var(--lexxy-color-ink-lightest);
+        color: var(--lexxy-color-ink);
+      }
+    }
 
     select {
       -webkit-appearance: none;

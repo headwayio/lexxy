@@ -12,6 +12,7 @@ const presets = new Configuration({
   default: {
     attachments: true,
     codeBlocks: true,
+    code: { tabSize: 2 },
     inlineCode: true,
     markdown: true,
     multiLine: true,

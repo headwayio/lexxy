@@ -486,6 +486,7 @@ export class LexicalEditorElement extends HTMLElement {
     this.#registerFileAcceptFilter()
     this.#attachDebugHooks()
     this.#attachToolbar()
+    this.#applyCodeSettings()
 
     this.#setInternalFormValue(this.value, { suppressEvent: true })
     this.#synchronizeWithChanges()
@@ -844,6 +845,13 @@ export class LexicalEditorElement extends HTMLElement {
         console.debug("empty", this.isEmpty, "blank", this.isBlank)
       })
     }))
+  }
+
+  #applyCodeSettings() {
+    const tabSize = this.config.get("code.tabSize")
+    if (tabSize) {
+      this.style.setProperty("--lexxy-code-tab-size", tabSize)
+    }
   }
 
   #attachToolbar() {
