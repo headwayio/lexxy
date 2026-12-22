@@ -1,11 +1,19 @@
 import ToolbarIcons from "./toolbar_icons"
 import { VIEWPORT_PADDING } from "../editor/block_helpers"
-import { createElement } from "../helpers/html_helper"
+import { createElement, generateDomId } from "../helpers/html_helper"
 import { getLastUsedColor, saveLastUsedColor } from "../helpers/storage_helper"
 
 const PALETTE_ICON = `<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
   <path d="M8 1C4.136 1 1 4.136 1 8s3.136 7 7 7c.644 0 1.167-.523 1.167-1.167 0-.303-.117-.573-.292-.77a1.15 1.15 0 01-.292-.763c0-.644.523-1.167 1.167-1.167h1.377c2.254 0 4.083-1.829 4.083-4.083C14.21 3.757 11.454 1 8 1zM3.917 8a1.167 1.167 0 110-2.333 1.167 1.167 0 010 2.333zm2.333-3.5a1.167 1.167 0 110-2.333 1.167 1.167 0 010 2.333zm3.5 0a1.167 1.167 0 110-2.333 1.167 1.167 0 010 2.333zm2.333 3.5a1.167 1.167 0 110-2.333 1.167 1.167 0 010 2.333z" fill="currentColor"/>
 </svg>`
+
+const COLOR_TRIGGER = `
+  <button type="button" role="menuitem" data-submenu="color" aria-haspopup="menu" class="lexxy-block-actions__item">
+    <span class="lexxy-block-actions__icon">${PALETTE_ICON}</span>
+    <span class="lexxy-block-actions__label">Color</span>
+    <span class="lexxy-block-actions__chevron" aria-hidden="true">›</span>
+  </button>
+`
 
 const TURN_INTO_OPTIONS = [
   { command: "setFormatParagraph", label: "Text", icon: ToolbarIcons.paragraph },
@@ -44,7 +52,9 @@ export class BlockActionsMenu extends HTMLElement {
   #resizeHandler = null
 
   connectedCallback() {
-    this.#render()
+    this.setAttribute("role", "menu")
+    this.setAttribute("tabindex", "-1")
+    if (!this.hasAttribute("data-selection-menu")) this.#render()
     this.addEventListener("click", this.#handleClick)
     this.addEventListener("keydown", this.#handleKeydown)
     this.addEventListener("mouseenter", this.#handleMouseenter, true)
@@ -59,6 +69,35 @@ export class BlockActionsMenu extends HTMLElement {
     document.removeEventListener("mousemove", this.#handleMousemove)
     this.#removeClickOutsideListener()
     this.#removeScrollResizeListeners()
+    this.#editorElement?.classList.remove("lexxy-editor--keyboard-menu")
+  }
+
+  showSelection({ anchor, editorElement, commands, onAction, onClose }) {
+    this.#editorElement = editorElement
+    this.#onAction = onAction
+    this.#onClose = onClose
+    this.#anchorElement = anchor
+
+    const main = createElement("div", { className: "lexxy-block-actions__panel", dataset: { panel: "main" } })
+    this.append(main)
+    let colors = main
+    const items = Array.from(commands, command => this.#formattingItem(command))
+    if (items.length) {
+      main.innerHTML = COLOR_TRIGGER
+      main.append(...items)
+      colors = createElement("div", {
+        className: "lexxy-block-actions__panel lexxy-block-actions__flyout", dataset: { panel: "color" }, hidden: true
+      })
+      this.append(colors)
+    }
+    this.#buildColorSubmenu(editorElement.config.get("highlight.buttons"), colors)
+
+    // Keep viewport coordinates even inside a transformed drawer or a scrolling dialog.
+    this.setAttribute("popover", "manual")
+    this.hidden = false
+    this.showPopover?.()
+    this.#present(anchor.getBoundingClientRect())
+    this.focus({ preventScroll: true })
   }
 
   show({ anchorElement, anchorRect, editorElement, onAction, onClose, blockRestriction = null, canUnwrapFromQuote = false, unwrapListType = null, isPlainParagraph = false }) {
@@ -92,6 +131,10 @@ export class BlockActionsMenu extends HTMLElement {
     }
 
     const rect = anchorElement ? anchorElement.getBoundingClientRect() : anchorRect
+    this.#present(rect)
+  }
+
+  #present(rect) {
     this.#position(rect)
     this.hidden = false
     this.#deactivateMouse()
@@ -265,8 +308,6 @@ export class BlockActionsMenu extends HTMLElement {
   }
 
   #render() {
-    this.setAttribute("role", "menu")
-    this.setAttribute("tabindex", "-1")
     this.innerHTML = `
       <div class="lexxy-block-actions__panel" data-panel="main">
         <div class="lexxy-block-actions__section">
@@ -274,11 +315,7 @@ export class BlockActionsMenu extends HTMLElement {
             <span class="lexxy-block-actions__label">Turn into</span>
             <span class="lexxy-block-actions__chevron">›</span>
           </button>
-          <button type="button" role="menuitem" data-submenu="color" class="lexxy-block-actions__item">
-            <span class="lexxy-block-actions__icon">${PALETTE_ICON}</span>
-            <span class="lexxy-block-actions__label">Color</span>
-            <span class="lexxy-block-actions__chevron">›</span>
-          </button>
+          ${COLOR_TRIGGER}
           <button type="button" role="menuitem" data-action="remove-quote" class="lexxy-block-actions__item" hidden>
             <span class="lexxy-block-actions__label">Remove Quote</span>
           </button>
@@ -310,8 +347,24 @@ export class BlockActionsMenu extends HTMLElement {
     `
   }
 
-  #buildColorSubmenu(colorConfig) {
-    const panel = this.querySelector("[data-panel=\"color\"]")
+  #formattingItem(command) {
+    const item = createElement("button", {
+      type: "button",
+      role: "menuitem",
+      className: "lexxy-block-actions__item",
+      dataset: { action: command.name }
+    })
+    const icon = command.querySelector("svg")
+    if (icon) {
+      const wrapper = createElement("span", { className: "lexxy-block-actions__icon" })
+      wrapper.append(icon.cloneNode(true))
+      item.append(wrapper)
+    }
+    item.append(createElement("span", { className: "lexxy-block-actions__label", textContent: command.title }))
+    return item
+  }
+
+  #buildColorSubmenu(colorConfig, panel = this.querySelector("[data-panel='color']")) {
     if (!panel) return
 
     // Build via DOM API rather than innerHTML string interpolation. `last`
@@ -379,6 +432,7 @@ export class BlockActionsMenu extends HTMLElement {
 
     const swatch = createElement("span", { className: "lexxy-block-actions__color-swatch" })
     swatch.style.setProperty(style, value)
+    swatch.setAttribute("aria-hidden", "true")
     if (style === "color") swatch.textContent = "A"
     button.appendChild(swatch)
 
@@ -501,8 +555,10 @@ export class BlockActionsMenu extends HTMLElement {
 
     this.#focusedIndex = Math.max(0, Math.min(index, items.length - 1))
     const focused = items[this.#focusedIndex]
-    focused?.classList.add("lexxy-block-actions__item--focused")
-    focused?.scrollIntoView({ block: "nearest" })
+    focused.id ||= generateDomId("lexxy-action")
+    this.setAttribute("aria-activedescendant", focused.id)
+    focused.classList.add("lexxy-block-actions__item--focused")
+    focused.scrollIntoView({ block: "nearest" })
 
     // Auto-open/close submenus when navigating the main panel with keyboard
     if (openSubmenu && !this.#openSubmenuName && focused?.dataset.submenu) {
@@ -544,6 +600,7 @@ export class BlockActionsMenu extends HTMLElement {
     this.#positionSubmenu(name)
 
     const trigger = this.querySelector(`[data-submenu="${name}"]`)
+    trigger?.setAttribute("aria-expanded", "true")
     trigger?.classList.add("lexxy-block-actions__item--active")
 
     if (focusSubmenu) {
@@ -565,13 +622,19 @@ export class BlockActionsMenu extends HTMLElement {
     const triggerRect = trigger.getBoundingClientRect()
     const mainPanel = this.querySelector("[data-panel=\"main\"]")
     const mainRect = mainPanel.getBoundingClientRect()
+    panel.style.left = ""
+    const fitsRight = mainRect.right + panel.offsetWidth <= window.innerWidth - VIEWPORT_PADDING
+    if (!fitsRight) {
+      const left = Math.max(VIEWPORT_PADDING - mainRect.left, 4 - panel.offsetWidth)
+      panel.style.left = `${left}px`
+    }
 
     // Reset positioning so we can measure the flyout's natural height
     panel.style.top = ""
     panel.style.bottom = ""
     panel.style.maxHeight = ""
 
-    const flyoutHeight = panel.scrollHeight
+    const flyoutHeight = panel.offsetHeight
 
     // Default: align top of flyout with the trigger row
     let topOffset = triggerRect.top - mainRect.top
@@ -592,7 +655,7 @@ export class BlockActionsMenu extends HTMLElement {
     // Cap max-height to available viewport space from the final top position
     const finalTop = mainRect.top + topOffset
     const availableHeight = window.innerHeight - finalTop - VIEWPORT_PADDING
-    panel.style.maxHeight = `${Math.max(availableHeight, 200)}px`
+    panel.style.maxHeight = `${availableHeight}px`
   }
 
   #closeAllSubmenus() {
@@ -600,6 +663,7 @@ export class BlockActionsMenu extends HTMLElement {
       panel.hidden = true
     }
     for (const item of this.querySelectorAll(".lexxy-block-actions__item--active")) {
+      item.setAttribute("aria-expanded", "false")
       item.classList.remove("lexxy-block-actions__item--active")
     }
     this.#openSubmenuName = null
@@ -721,6 +785,9 @@ export class BlockActionsMenu extends HTMLElement {
     this.classList.remove("lexxy-block-actions--mouse-active")
     this.#editorElement?.classList.add("lexxy-editor--keyboard-menu")
 
+    // Hiding a focused popover would drop keyboard focus.
+    if (this.hasAttribute("popover")) return
+
     // Force browser to clear :hover state by triggering a reflow.
     // Changing pointer-events alone doesn't make the browser re-evaluate
     // :hover on elements the cursor is already over.
@@ -768,6 +835,17 @@ export class BlockActionsMenu extends HTMLElement {
           this.#focusItem(triggerIndex >= 0 ? triggerIndex : 0)
         }
         break
+      case "Home":
+      case "End":
+        event.preventDefault()
+        event.stopPropagation()
+        this.#deactivateMouse()
+        this.#focusItem(event.key === "Home" ? 0 : this.#menuItems.length - 1)
+        break
+      case "Tab":
+        this.close()
+        break
+      case " ":
       case "Enter": {
         event.preventDefault()
         event.stopPropagation()

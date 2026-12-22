@@ -2525,6 +2525,20 @@ lexxy-block-actions {
   font-size: 14px;
 }
 
+lexxy-block-actions[data-selection-menu] {
+  inset: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  background: transparent;
+}
+
+lexxy-block-actions[data-selection-menu] [data-panel="main"] {
+  box-sizing: border-box;
+  max-height: min(320px, calc(100vh - 32px));
+}
+
 .lexxy-block-actions__panel {
   background: var(--lexxy-color-surface, #fff);
   border: 1px solid var(--lexxy-color-ink-lightest, #e5e7eb);

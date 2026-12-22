@@ -22,6 +22,10 @@ From the editor, press `Shift+Tab` to focus the formatting toolbar. Once focus i
 
 If you opened the menu from the toolbar with the keyboard, `Escape` returns focus to its button. Otherwise, it returns focus to the editor.
 
+### Inline menus
+
+Select text and press `Ctrl+/`. Use `Up` and `Down` to move through the choices, or `Home` and `End` to jump to the first or last item. On Color, press `Right` or `Enter` to see text and background colors. Press `Enter` or `Space` to apply the highlighted choice. Press `Left` or `Escape` to leave the submenu. At the top level, `Escape` returns to the selection without changing it.
+
 ### Formatting and history
 
 These shortcuts work while editing text:
@@ -32,8 +36,8 @@ These shortcuts work while editing text:
 | `Ctrl+I` | Toggle italic. |
 | `Ctrl+U` | Toggle underline. |
 | `Ctrl+K` | Open the link dialog. |
-| `Ctrl+/` | Open Text formatting for selected text. In block selection mode, open block actions. |
-| `Ctrl+Alt+H` | Open Color highlight. Use the arrow keys to choose a color and `Enter` to apply it. |
+| `Ctrl+/` | Open the formatting menu beside the selected text. In block selection mode, open block actions. |
+| `Ctrl+Alt+H` | Open the inline color menu directly. |
 | `Ctrl+Shift+H` | Apply the last color again with block editing enabled. |
 | `Ctrl+Z` | Undo. |
 | `Ctrl+Shift+Z` | Redo. `Ctrl+Y` also works on Windows and Linux. |

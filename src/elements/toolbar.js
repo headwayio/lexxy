@@ -17,6 +17,7 @@ export class LexicalToolbarElement extends HTMLElement {
   static observedAttributes = [ "connected" ]
   #listeners = new ListenerBin()
   #refreshToolbarAF = null
+  #selectionMenu = null
 
   constructor() {
     super()
@@ -37,6 +38,8 @@ export class LexicalToolbarElement extends HTMLElement {
   }
 
   dispose() {
+    this.#selectionMenu?.remove()
+    this.#selectionMenu = null
     this.#listeners.dispose()
 
     cancelAnimationFrame(this.#refreshToolbarAF)
@@ -144,7 +147,7 @@ export class LexicalToolbarElement extends HTMLElement {
     if (button.ariaDisabled === "true") return
 
     const { command, payload } = button.dataset
-    const shouldKeepToolbarFocus = isKeyboardActivation(event) && !this.#belongsToDropdown(button)
+    const shouldKeepToolbarFocus = isKeyboardActivation(event) && button === document.activeElement && !this.#belongsToDropdown(button)
 
     this.editor.update(() => {
       this.editor.dispatchCommand(command, payload)
@@ -176,9 +179,68 @@ export class LexicalToolbarElement extends HTMLElement {
 
       event.preventDefault()
       event.stopPropagation()
-      button.click()
+      if (button.name === "format" || button.name === "highlight") {
+        this.#openSelectionMenu(button)
+      } else {
+        button.click()
+      }
       return
     }
+  }
+
+  #openSelectionMenu(button) {
+    const editorElement = this.editorElement
+    const root = this.editor.getRootElement()
+    const selection = window.getSelection()
+    let anchor = root.querySelector(".lexxy-editor__block--focused")
+    if (!anchor && selection.rangeCount && root.contains(selection.anchorNode)) {
+      anchor = selection.getRangeAt(0).cloneRange()
+    }
+
+    const commands = new Map()
+    if (button.name === "format") {
+      for (const command of this.#formattingButtons) {
+        if (!command.disabled && command.ariaDisabled !== "true") commands.set(command.name, command)
+      }
+    }
+
+    const menu = document.createElement("lexxy-block-actions")
+    menu.hidden = true
+    menu.setAttribute("data-selection-menu", "")
+    menu.setAttribute("aria-label", button.title)
+    editorElement.appendChild(menu)
+    this.#selectionMenu = menu
+    menu.showSelection({
+      anchor: anchor || root,
+      editorElement,
+      commands: commands.values(),
+      onAction: (action) => {
+        if (action.type === "color") {
+          this.editor.dispatchCommand("toggleHighlight", { [action.style]: action.value })
+        } else if (action.type === "remove-color") {
+          this.editor.dispatchCommand("removeHighlight")
+        } else {
+          commands.get(action.type)?.click()
+        }
+      },
+      onClose: () => {
+        this.#selectionMenu = null
+        menu.remove()
+        if (editorElement.hasBlockSelection) {
+          root.focus({ preventScroll: true })
+        } else {
+          this.editor.focus()
+        }
+      }
+    })
+  }
+
+  get #formattingButtons() {
+    // Keep a stable order even when the toolbar moves buttons into overflow.
+    const inline = [ "bold", "italic", "strikethrough", "underline" ]
+    const buttons = inline.map(name => this.querySelector(`button[name="${name}"]`))
+    const formats = this.querySelectorAll("button[name=paragraph], .lexxy-heading-button, button[name=clear-formatting]")
+    return [ ...buttons.filter(Boolean), ...formats ]
   }
 
   #hasSelectedText() {
