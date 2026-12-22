@@ -2307,7 +2307,7 @@ action-text-attachment[content-type^="application/vnd.actiontext"] {
     block-size: 5px;
     border-radius: 50%;
     border: 1.5px solid var(--lexxy-focus-ring-color);
-    background: var(--lexxy-color-surface, #fff);
+    background: var(--lexxy-color-surface, var(--lexxy-color-canvas, #fff));
     margin-inline-start: -2.5px;
     margin-inline-end: var(--indicator-gap, 0px);
   }
@@ -2540,8 +2540,8 @@ lexxy-block-actions[data-selection-menu] [data-panel="main"] {
 }
 
 .lexxy-block-actions__panel {
-  background: var(--lexxy-color-surface, #fff);
-  border: 1px solid var(--lexxy-color-ink-lightest, #e5e7eb);
+  background: var(--lexxy-color-surface, var(--lexxy-color-canvas, #fff));
+  border: 1px solid var(--lexxy-color-ink-lighter, #e5e7eb);
   border-radius: 8px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.08);
   padding: 4px;
@@ -2645,12 +2645,12 @@ lexxy-editor.lexxy-editor--keyboard-menu * {
 }
 
 .lexxy-block-actions__chevron {
-  color: var(--lexxy-color-ink-lighter, #9ca3af);
+  color: var(--lexxy-color-text-subtle, #6b7280);
   font-size: 16px;
 }
 
 .lexxy-block-actions__shortcut {
-  color: var(--lexxy-color-ink-lighter, #9ca3af);
+  color: var(--lexxy-color-text-subtle, #6b7280);
   font-size: 12px;
 }
 
@@ -2662,7 +2662,7 @@ lexxy-editor.lexxy-editor--keyboard-menu * {
   font-size: 11px;
   font-weight: 500;
   text-transform: uppercase;
-  color: var(--lexxy-color-ink-lighter, #9ca3af);
+  color: var(--lexxy-color-text-subtle, #6b7280);
   padding: 8px 10px 2px;
   letter-spacing: 0.05em;
 }

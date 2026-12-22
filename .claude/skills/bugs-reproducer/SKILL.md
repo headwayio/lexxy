@@ -445,6 +445,8 @@ These are areas where bugs tend to cluster, based on the architecture:
 
 **Toolbar focus after commands** — Clicking a toolbar button with the mouse moves focus to the button. If focus isn't returned to the editor, keyboard shortcuts like Ctrl+Z go to the browser instead of Lexical. The toolbar calls `editor.focus()` after mouse-click commands to prevent this.
 
+**Theme mismatches in floating menus** — A menu can inherit the host's light ink while a white fallback stays fixed. Open the menu with an inverted ink palette, then check an unfocused row, the active row, secondary labels, and any flyout against the editor canvas. The focused row can look correct even if the rest of the menu is unreadable.
+
 **Competing hover and focus state** — A selector list such as `button:hover, button:focus` returns the first match in DOM order, not the hovered button first. Automatically focusing a menu item can therefore pin previews to that item while the pointer moves elsewhere. Resolve pointer and focus interactions explicitly, exclude triggers without commands, and test keyboard navigation with the pointer stationary over another action, pointer exit, and menu closure.
 
 **Nested keyboard handlers** — Shared popovers can intercept keys intended for their containing toolbar even when their panels are closed. Focus restoration flags retained from a previous opening can make identical keypresses behave differently depending on interaction history. Exercise closed triggers both before and after opening their panels, and distinguish the main toolbar from contextual toolbars that explicitly return focus to the editor.
