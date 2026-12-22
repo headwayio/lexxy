@@ -5,7 +5,7 @@ import { selectAttachment } from "../../helpers/attachment_helpers.js"
 const AUDIO = '<action-text-attachment sgid="audio" content-type="audio/mpeg" filename="example.mp3" caption="Example"></action-text-attachment>'
 
 test.beforeEach(async ({ page, editor }) => {
-  await page.goto("/attachment-controls.html")
+  await page.goto("/attachment-controls.html?block-editing")
   await page.waitForSelector("lexxy-editor[connected]")
   await editor.setValue(`<p>Before</p>${AUDIO}<p>After</p>`)
   await editor.flush()
@@ -182,7 +182,7 @@ test("controls respect the editor scrollport and keyboard focus reveals their at
   const viewport = await editor.content.boundingBox()
   const before = await editor.content.evaluate(element => element.scrollTop)
   await page.mouse.move(viewport.x + viewport.width / 2, viewport.y + 20)
-  await page.mouse.wheel(0, 160)
+  await page.mouse.wheel(0, Math.ceil(viewport.height))
   await expect.poll(() => editor.content.evaluate(element => element.scrollTop)).toBeGreaterThan(before)
   const play = page.getByRole("button", { name: "Play Example", exact: true })
   await expect.poll(async () => {
@@ -199,7 +199,7 @@ test("controls respect the editor scrollport and keyboard focus reveals their at
 })
 
 test("toolbar shortcuts reveal bottom-aligned controls on an attachment taller than its scrollport", async ({ page, editor }) => {
-  await page.goto("/attachment-controls.html?unplaced")
+  await page.goto("/attachment-controls.html?unplaced&block-editing")
   await editor.waitForConnected()
   await page.addStyleTag({ content: `
     .lexxy-editor__content { max-height: 150px; overflow: auto; }
@@ -220,7 +220,7 @@ test("toolbar shortcuts reveal bottom-aligned controls on an attachment taller t
 })
 
 test("a standalone field retains native navigation without an extra group or toolbar", async ({ page, editor }) => {
-  await page.goto("/attachment-controls.html?field")
+  await page.goto("/attachment-controls.html?field&block-editing")
   await page.waitForSelector("lexxy-editor[connected]")
   await editor.setValue(AUDIO)
   const native = await page.evaluateHandle(() => {
@@ -248,7 +248,7 @@ test("a standalone field retains native navigation without an extra group or too
 })
 
 test("fields on a selected attachment retain native caret and Tab navigation", async ({ page, editor }) => {
-  await page.goto("/attachment-controls.html?fields")
+  await page.goto("/attachment-controls.html?fields&block-editing")
   await page.waitForSelector("lexxy-editor[connected]")
   await editor.setValue(AUDIO)
   await page.getByRole("button", { name: "Play Example", exact: true }).click()
@@ -269,12 +269,12 @@ test("fields on a selected attachment retain native caret and Tab navigation", a
 test("two extensions cannot silently claim the same attachment controls", async ({ page }) => {
   const errors = []
   page.on("pageerror", error => errors.push(error.message))
-  await page.goto("/attachment-controls.html?duplicate")
+  await page.goto("/attachment-controls.html?duplicate&block-editing")
   await expect.poll(() => errors).toContain("Only one controls definition can target test-audio")
 })
 
 test("inline attachment controls keep their anchor position", async ({ page, editor }) => {
-  await page.goto("/attachment-controls.html?inline")
+  await page.goto("/attachment-controls.html?inline&block-editing")
   await page.waitForSelector("lexxy-editor[connected]")
   await editor.setValue(`<p>Before ${AUDIO} After</p>`)
   await expect(page.locator("lexxy-attachment-toolbar[data-custom-controls]")).toHaveAttribute("data-presentation", "inline")
@@ -294,7 +294,7 @@ test("inline attachment controls keep their anchor position", async ({ page, edi
 })
 
 test("buttons on unlabelled attachments keep their native Tab stops", async ({ page, editor }) => {
-  await page.goto("/attachment-controls.html?unlabelled")
+  await page.goto("/attachment-controls.html?unlabelled&block-editing")
   await page.waitForSelector("lexxy-editor[connected]")
   await editor.setValue(`<p>Before</p>${AUDIO}<p>After</p>`)
   await editor.content.locator("p").first().click()
@@ -344,7 +344,7 @@ test("caret navigation avoids attachment geometry work while edits still reposit
 })
 
 test("a control on a table follows edits and keeps its normal keyboard behavior", async ({ page, editor }) => {
-  await page.goto("/attachment-controls.html?table")
+  await page.goto("/attachment-controls.html?table&block-editing")
   await page.waitForSelector("lexxy-editor[connected]")
   await editor.setValue("<table><tbody><tr><td>First cell</td></tr></tbody></table>")
   await editor.flush()
@@ -364,7 +364,7 @@ test("a control on a table follows edits and keeps its normal keyboard behavior"
 })
 
 test("the scrollport clips a control below the table at the scrollport's edge", async ({ page, editor }) => {
-  await page.goto("/attachment-controls.html?table")
+  await page.goto("/attachment-controls.html?table&block-editing")
   await editor.waitForConnected()
   await page.addStyleTag({ content: ".lexxy-editor__content { height: 150px; overflow: auto; }" })
   await editor.setValue(`<p>${"Before<br>".repeat(12)}</p><table><tbody><tr><td>Cell</td></tr></tbody></table><p>${"After<br>".repeat(12)}</p>`)
@@ -395,7 +395,7 @@ test("the scrollport clips a control below the table at the scrollport's edge", 
 })
 
 test("page scrolling reveals controls from an editor initialized below the viewport", async ({ page, editor }) => {
-  await page.goto("/attachment-controls.html?table")
+  await page.goto("/attachment-controls.html?table&block-editing")
   await editor.waitForConnected()
   await page.addStyleTag({ content: "body { padding-block-start: 120vh; } .lexxy-editor__content { height: 150px; overflow: auto; }" })
   await editor.setValue("<table><tbody><tr><td>Cell</td></tr></tbody></table>")

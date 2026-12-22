@@ -1,3 +1,4 @@
+import BlockActionsMenu from "./block_actions_menu"
 import Toolbar from "./toolbar"
 import ToolbarDropdown from "./toolbar_dropdown"
 import HeadingDropdown from "./dropdown/heading"
@@ -19,6 +20,7 @@ export function defineElements() {
     "lexxy-highlight-dropdown": HighlightDropdown,
     "lexxy-link-dropdown": LinkDropdown,
 
+    "lexxy-block-actions": BlockActionsMenu,
     "lexxy-editor": Editor,
 
     // Prompt must be registered AFTER Editor

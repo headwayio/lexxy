@@ -1,5 +1,5 @@
 import { $caretFromPoint, $createNodeSelection, $createParagraphNode, $findMatchingParent, $getCaretInDirection, $getCaretRange, $getChildCaret, $getCommonAncestor, $getRoot, $getSelection, $getSiblingCaret, $isChildCaret, $isDecoratorNode, $isElementNode, $isExtendableTextPointCaret, $isLineBreakNode, $isNodeSelection, $isParagraphNode, $isRangeSelection, $isRootNode, $isRootOrShadowRoot, $isSiblingCaret, $isTextNode, $isTextPointCaret, $normalizeCaret, $normalizeSelection__EXPERIMENTAL as $normalizeSelection, $rewindSiblingCaret, $setSelectionFromCaretRange, $splitAtPointCaretNext, TextNode } from "lexical"
-import { ListNode } from "@lexical/list"
+import { ListItemNode, ListNode } from "@lexical/list"
 import { $getNearestNodeOfType, $lastToFirstIterator } from "@lexical/utils"
 import { $wrapNodeInElement } from "@lexical/utils"
 import { $ensureForwardRangeSelection, $isAtNodeEnd } from "@lexical/selection"
@@ -82,6 +82,10 @@ export function announceFromEditor(editor, message) {
 export function isEditorFocused(editor) {
   const rootElement = editor.getRootElement()
   return rootElement !== null && rootElement.contains(document.activeElement)
+}
+
+export function getListItemNode(node) {
+  return $getNearestNodeOfType(node, ListItemNode)
 }
 
 export function $isAtNodeEdge(point, atStart = null) {

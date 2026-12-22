@@ -7,7 +7,7 @@ import { expect } from "@playwright/test"
 // keyboard must leave the page where it is.
 test.describe("Moving through a pinned toolbar with the keyboard", () => {
   test.beforeEach(async ({ page, editor }) => {
-    await page.goto("/")
+    await page.goto("/?block-editing")
     await page.waitForSelector("lexxy-toolbar[connected]")
     await page.addStyleTag({ content: `
       html { scroll-padding-block-start: 120px; }
@@ -62,7 +62,12 @@ test.describe("Moving through a pinned toolbar with the keyboard", () => {
   })
 
   test("Shift+Tab from the text into the toolbar keeps the page scroll position", async ({ page, editor }) => {
-    await clickInPlace(page, editor.content.locator("p").nth(20))
+    // Keep the paragraph above the sticky toolbar (top 40px), inside the
+    // page's scroll padding, regardless of the editor's first-block inset.
+    const paragraph = editor.content.locator("p").nth(20)
+    await paragraph.evaluate(p => window.scrollBy(0, p.getBoundingClientRect().top - 20))
+    await clickInPlace(page, paragraph)
+    await expect(editor.content).toBeFocused()
     const scrollBefore = await scrollY(page)
 
     await page.keyboard.press("Shift+Tab")
@@ -138,7 +143,7 @@ test.describe("Shift+Tab inside an attachment", () => {
 
   test("moves to the previous link, not the toolbar", async ({ page, editor, browserName }) => {
     test.skip(browserName === "firefox", "Firefox doesn't let links inside the editable text take focus")
-    await page.goto("/attachments-unset-permitted-list.html")
+    await page.goto("/attachments-unset-permitted-list.html?block-editing")
     await page.waitForSelector("lexxy-toolbar[connected]")
     await editor.setValue(`<p>Before</p>${linkAttachment(1)}${linkAttachment(2)}`)
     await editor.flush()

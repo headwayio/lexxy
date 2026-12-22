@@ -24,6 +24,7 @@ export default {
     /^@lexical\//,
     "lexical",
     "dompurify",
+    "fuzzysort",
     "marked",
     "prismjs",
     /^prismjs\//,

@@ -11,6 +11,7 @@ import { $createListItemNode, $createListNode, $isListNode, INSERT_ORDERED_LIST_
 import { CustomActionTextAttachmentNode } from "../nodes/custom_action_text_attachment_node"
 import { $createLinkNode, $toggleLink } from "@lexical/link"
 import { parseHtml } from "../helpers/html_helper"
+import { getListItemNode } from "../helpers/lexical_helper"
 import { $forEachSelectedTextNode, $setBlocksType } from "@lexical/selection"
 import Uploader from "./contents/uploader"
 import { $isActionTextAttachmentNode } from "../nodes/action_text_attachment_node"
@@ -76,6 +77,22 @@ export default class Contents {
     const selection = $getSelection()
     if (!$isRangeSelection(selection)) return
 
+    // When inside a wrapped block in a list item, unwrap back to regular content
+    const listItem = this.#singleSelectedListItem(selection)
+    if (listItem) {
+      const children = listItem.getChildren()
+      const wrappedChild = children.find(c =>
+        $isElementNode(c) && !$isListNode(c) && !$isParagraphNode(c)
+      )
+      if (wrappedChild) {
+        for (const child of [ ...wrappedChild.getChildren() ]) {
+          listItem.append(child)
+        }
+        wrappedChild.remove()
+        return
+      }
+    }
+
     $expandSelectionToLineBreaksAndSplitAtEdges(selection, (node) => $getNearestBlockElementAncestorOrThrow(node))
     $setBlocksType(selection, () => $createParagraphNode(), $copyBlockFormat)
   }
@@ -84,8 +101,58 @@ export default class Contents {
     const selection = $getSelection()
     if (!$isRangeSelection(selection)) return
 
+    // When the cursor is inside a list item, wrap the content in a heading
+    // node (creating a wrapped block) instead of replacing the LI container.
+    const listItem = this.#singleSelectedListItem(selection)
+    if (listItem) {
+      this.#wrapListItemInBlock(listItem, $createHeadingNode(tag))
+      return
+    }
+
     $expandSelectionToLineBreaksAndSplitAtEdges(selection)
     $setBlocksType(selection, () => $createHeadingNode(tag), $copyBlockFormat)
+  }
+
+  // The wrapped-block flow converts exactly one list item. When the selection
+  // reaches beyond a single item — across sibling items, into a nested list, or
+  // out to surrounding content — fall through to the range-based path so the
+  // whole selection converts, which is what the toolbar commands promise.
+  #singleSelectedListItem(selection) {
+    const anchorItem = getListItemNode(selection.anchor.getNode())
+    if (!anchorItem) return null
+
+    const focusItem = getListItemNode(selection.focus.getNode())
+    if (!focusItem || !anchorItem.is(focusItem)) return null
+
+    return anchorItem
+  }
+
+  // Wrap a list item's inline content in a block element (heading, quote, code).
+  // If the item already contains a wrapped block, swaps the block type.
+  #wrapListItemInBlock(listItem, block) {
+    const children = listItem.getChildren()
+
+    const existingWrapped = children.find(c =>
+      $isElementNode(c) && !$isListNode(c) && !$isParagraphNode(c)
+    )
+    if (existingWrapped) {
+      for (const child of [ ...existingWrapped.getChildren() ]) {
+        block.append(child)
+      }
+      existingWrapped.replace(block)
+    } else {
+      for (const child of [ ...children ]) {
+        if ($isListNode(child)) continue
+        block.append(child)
+      }
+      const firstChild = listItem.getFirstChild()
+      if (firstChild) {
+        firstChild.insertBefore(block)
+      } else {
+        listItem.append(block)
+      }
+    }
+    block.selectEnd()
   }
 
   applyUnorderedListFormat() {
@@ -115,6 +182,11 @@ export default class Contents {
   toggleCodeBlock() {
     const selection = $getSelection()
     if (!$isRangeSelection(selection)) return
+
+    // No list-item wrapping here. The toolbar's Code button converts the
+    // selected content, matching upstream; producing a code block *inside* a
+    // list item is the block-select "Turn into Code" affordance, which runs
+    // through BlockSelectionExtension#createBlockForCommand and is unaffected.
 
     if (this.#insertNodeIfRoot($createCodeNode("plain"))) return
 

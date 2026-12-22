@@ -1,6 +1,6 @@
 import { nextFrame } from "../helpers/timing_helper"
 import { ListenerBin, registerEventListener } from "../helpers/listener_helper"
-import { focusWithoutNeedlessScroll, handleRollingTabIndex, isKeyboardActivation, trapFocusAtTabBoundary } from "../helpers/accessibility_helper"
+import { focusWithoutNeedlessScroll, handleRollingTabIndex, isKeyboardActivation, isMenuShortcut, trapFocusAtTabBoundary } from "../helpers/accessibility_helper"
 
 export class ToolbarDropdown extends HTMLElement {
   #listeners = new ListenerBin()
@@ -62,7 +62,16 @@ export class ToolbarDropdown extends HTMLElement {
   }
 
   close({ focusEditor = true } = {}) {
-    if (focusEditor) this.editor?.focus()
+    if (focusEditor) {
+      // With an active block selection, focus the root element directly and
+      // suppress scrolling — editor.focus() would collapse to a caret and
+      // scroll the block selection out of view.
+      if (this.editorElement?.hasBlockSelection) {
+        this.editor.getRootElement()?.focus({ preventScroll: true })
+      } else {
+        this.editor?.focus()
+      }
+    }
 
     if (this.isClosed) return
     this.trigger.ariaExpanded = false
@@ -99,7 +108,7 @@ export class ToolbarDropdown extends HTMLElement {
   }
 
   #handleKeyDown = (event) => {
-    if (event.key === "Escape" && this.isOpen) {
+    if (this.isOpen && (event.key === "Escape" || isMenuShortcut(event))) {
       event.preventDefault()
       event.stopPropagation()
       this.close({ focusEditor: !this.#shouldReturnFocusToTrigger })
