@@ -499,8 +499,6 @@ export class CommandDispatcher {
   #handleTabKey(event) {
     if (this.selection.isInsideList) {
       return this.#handleTabForList(event)
-    } else if (this.selection.isInsideCodeBlock) {
-      return this.#handleTabForCode()
     }
     return false
   }
@@ -511,11 +509,6 @@ export class CommandDispatcher {
     event.preventDefault()
     const command = event.shiftKey? OUTDENT_CONTENT_COMMAND : INDENT_CONTENT_COMMAND
     return this.editor.dispatchCommand(command)
-  }
-
-  #handleTabForCode() {
-    const selection = $getSelection()
-    return $isRangeSelection(selection) && selection.isCollapsed()
   }
 
 }
