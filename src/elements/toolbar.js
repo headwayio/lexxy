@@ -17,6 +17,7 @@ export class LexicalToolbarElement extends HTMLElement {
   static observedAttributes = [ "connected" ]
   #listeners = new ListenerBin()
   #refreshToolbarAF = null
+  #selectionMenu = null
 
   constructor() {
     super()
@@ -37,6 +38,8 @@ export class LexicalToolbarElement extends HTMLElement {
   }
 
   dispose() {
+    this.#selectionMenu?.remove()
+    this.#selectionMenu = null
     this.#listeners.dispose()
 
     cancelAnimationFrame(this.#refreshToolbarAF)
@@ -125,6 +128,11 @@ export class LexicalToolbarElement extends HTMLElement {
   }
 
   #handleButtonClicked = (event) => {
+    if (event.target.closest("button[name='format-color']")) {
+      this.querySelector("lexxy-highlight-dropdown").trigger.click()
+      return
+    }
+
     this.#handleTargetClicked(event, "[data-command]", this.#dispatchButtonCommand.bind(this))
   }
 
@@ -158,19 +166,98 @@ export class LexicalToolbarElement extends HTMLElement {
   }
 
   #handleHotkey = (event) => {
-    const buttons = this.querySelectorAll("[data-hotkey]")
-    buttons.forEach((button) => {
+    if (event.defaultPrevented || event.isComposing) return
+    if (event.ctrlKey && event.getModifierState("AltGraph")) return
+    if (event.target !== this.editorElement.editorContentElement) return
+
+    const combination = this.#keyCombinationFor(event)
+    for (const button of this.querySelectorAll("[data-hotkey]")) {
       const hotkeys = button.dataset.hotkey.toLowerCase().split(/\s+/)
-      if (hotkeys.includes(this.#keyCombinationFor(event))) {
-        event.preventDefault()
-        event.stopPropagation()
+      if (!hotkeys.includes(combination)) continue
+      if ((button.name === "format" || button.name === "highlight") && !this.editorElement.supportsBlockEditing) continue
+      if (button.ariaDisabled === "true" || !isActiveAndVisible(button)) continue
+      if (button.hasAttribute("data-requires-selection") && !this.#hasSelectedText()) continue
+
+      event.preventDefault()
+      event.stopPropagation()
+      if (button.name === "format" || button.name === "highlight") {
+        this.#openSelectionMenu(button)
+      } else {
         button.click()
+      }
+      return
+    }
+  }
+
+  #openSelectionMenu(button) {
+    const editorElement = this.editorElement
+    const root = this.editor.getRootElement()
+    const selection = window.getSelection()
+    let anchor = root.querySelector(".lexxy-editor__block--focused")
+    if (!anchor && selection.rangeCount && root.contains(selection.anchorNode)) {
+      anchor = selection.getRangeAt(0).cloneRange()
+    }
+
+    const commands = new Map()
+    if (button.name === "format") {
+      for (const command of this.#formattingButtons) {
+        if (!command.disabled && command.ariaDisabled !== "true") commands.set(command.name, command)
+      }
+    }
+
+    const menu = document.createElement("lexxy-block-actions")
+    menu.hidden = true
+    menu.setAttribute("data-selection-menu", "")
+    menu.setAttribute("aria-label", button.title)
+    editorElement.appendChild(menu)
+    this.#selectionMenu = menu
+    menu.showSelection({
+      anchor: anchor || root,
+      editorElement,
+      commands: commands.values(),
+      onAction: (action) => {
+        if (action.type === "color") {
+          this.editor.dispatchCommand("toggleHighlight", { [action.style]: action.value })
+        } else if (action.type === "remove-color") {
+          this.editor.dispatchCommand("removeHighlight")
+        } else {
+          commands.get(action.type)?.click()
+        }
+      },
+      onClose: () => {
+        this.#selectionMenu = null
+        menu.remove()
+        if (editorElement.hasBlockSelection) {
+          root.focus({ preventScroll: true })
+        } else {
+          this.editor.focus()
+        }
       }
     })
   }
 
+  get #formattingButtons() {
+    // Keep a stable order even when the toolbar moves buttons into overflow.
+    const inline = [ "bold", "italic", "strikethrough", "underline" ]
+    const buttons = inline.map(name => this.querySelector(`button[name="${name}"]`))
+    const formats = this.querySelectorAll("button[name=paragraph], .lexxy-heading-button, button[name=clear-formatting]")
+    return [ ...buttons.filter(Boolean), ...formats ]
+  }
+
+  #hasSelectedText() {
+    if (this.editorElement.hasBlockSelection) return false
+
+    return this.editor.getEditorState().read(() => {
+      const selection = $getSelection()
+      return $isRangeSelection(selection) && !selection.isCollapsed() && selection.getTextContent().length > 0
+    })
+  }
+
   #keyCombinationFor(event) {
-    const pressedKey = event.key.toLowerCase()
+    // Option can change the character reported by event.key on macOS.
+    let pressedKey = event.key.toLowerCase()
+    if (event.altKey && event.code === "KeyH") pressedKey = "h"
+
     const modifiers = [
       event.ctrlKey ? "ctrl" : null,
       event.metaKey ? "cmd" : null,
@@ -494,7 +581,7 @@ export class LexicalToolbarElement extends HTMLElement {
       </button>
 
       <lexxy-toolbar-dropdown class="lexxy-editor__toolbar-dropdown">
-        <button data-dropdown-trigger class="lexxy-editor__toolbar-button lexxy-editor__toolbar-button--chevron" type="button" name="format" title="Text formatting" aria-haspopup="menu" aria-expanded="false">
+        <button data-dropdown-trigger class="lexxy-editor__toolbar-button lexxy-editor__toolbar-button--chevron" type="button" name="format" title="Text formatting" data-hotkey="ctrl+/ cmd+/" data-requires-selection aria-keyshortcuts="Control+/ Meta+/" aria-haspopup="menu" aria-expanded="false">
           ${ToolbarIcons.heading}
         </button>
         <div data-dropdown-panel role="menu" aria-label="Text formatting" class="lexxy-editor__toolbar-dropdown-list" hidden>
@@ -505,6 +592,9 @@ export class LexicalToolbarElement extends HTMLElement {
             <div class="lexxy-heading-options"></div>
           </lexxy-heading-dropdown>
           <div class="lexxy-editor__toolbar-separator" role="separator"></div>
+          <button type="button" name="format-color" role="menuitem" aria-haspopup="menu">
+            ${ToolbarIcons.highlight} <span>Color</span>
+          </button>
           <button type="button" name="clear-formatting" data-command="clearFormatting" title="Clear formatting" role="menuitem">
             ${ToolbarIcons.clearFormatting} <span>Clear formatting</span>
           </button>
@@ -512,7 +602,7 @@ export class LexicalToolbarElement extends HTMLElement {
       </lexxy-toolbar-dropdown>
 
       <lexxy-highlight-dropdown class="lexxy-editor__toolbar-dropdown lexxy-editor__toolbar-dropdown--highlight">
-        <button data-dropdown-trigger class="lexxy-editor__toolbar-button lexxy-editor__toolbar-button--chevron" type="button" name="highlight" title="Color highlight" aria-haspopup="menu" aria-expanded="false">
+        <button data-dropdown-trigger class="lexxy-editor__toolbar-button lexxy-editor__toolbar-button--chevron" type="button" name="highlight" title="Color highlight" data-hotkey="ctrl+alt+h cmd+alt+h" aria-keyshortcuts="Control+Alt+H Meta+Alt+H" aria-haspopup="menu" aria-expanded="false">
           ${ToolbarIcons.highlight}
         </button>
         <div data-dropdown-panel role="menu" aria-label="Color highlight" hidden>
