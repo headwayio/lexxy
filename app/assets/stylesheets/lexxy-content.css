@@ -72,6 +72,19 @@
     color: inherit;
   }
 
+  mark[style*="background-color"] {
+    border-radius: 6px;
+    padding-block: 2px;
+
+    &[data-pad-start] {
+      padding-inline-start: 4px;
+    }
+
+    &[data-pad-end] {
+      padding-inline-end: 4px;
+    }
+  }
+
   blockquote {
     border-inline-start: 0.25em solid var(--lexxy-color-ink-lighter);
     font-style: italic;
