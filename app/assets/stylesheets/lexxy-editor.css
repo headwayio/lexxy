@@ -439,10 +439,10 @@
 
 :where(lexxy-editor[data-block-editing]) .lexxy-editor__content {
   padding-inline-start: var(--lexxy-block-handle-gutter);
-  padding-block-start: var(--lexxy-block-handle-gutter);
+  padding-block: var(--lexxy-block-handle-gutter);
 }
 
-/* Align the first visible line or block edge with the handle gutter.
+/* Align the first and last visible lines or block edges with the handle gutter.
    The placeholder and the empty paragraph must share the same baseline. */
 lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__content {
   /* Mixed lists normally add space between items, including before the first. */
@@ -459,6 +459,44 @@ lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__con
   ))),
   > :is(ul, ol):first-child > li:first-child > :is(h1, h2, h3, h4, h5, h6) {
     margin-block-start: calc((1cap - 1lh) / 2);
+  }
+
+  /* Use the gutter in place of the final block's inter-block spacing. */
+  > :last-child,
+  > :has(+ .provisional-paragraph:last-child),
+  > :is(ul, ol):last-child > li:last-child {
+    margin-block-end: 0;
+  }
+
+  > :last-child:is(h1, h2, h3, h4, h5, h6),
+  > p:last-child:not(.provisional-paragraph):not(:has(> figure)),
+  > :is(ul, ol):last-child > li:last-child:not(:has(> :is(
+    h1, h2, h3, h4, h5, h6, figure, blockquote, pre, code[data-language], .lexxy-content__table-wrapper
+  ))),
+  > :is(ul, ol):last-child > li:last-child > :is(h1, h2, h3, h4, h5, h6) {
+    margin-block-end: calc((1cap - 1lh) / 2);
+  }
+
+  > p.provisional-paragraph:last-child {
+    margin-block-end: -1lh;
+
+    &.hidden {
+      margin-block-end: -0.5ch;
+    }
+  }
+
+  > :nth-last-child(1 of :not(.provisional-paragraph)).horizontal-divider,
+  > p:last-child > .horizontal-divider,
+  > :is(ul, ol):last-child > li:last-child > .horizontal-divider {
+    margin-block-end: -4px;
+  }
+
+  > :nth-last-child(1 of :not(.provisional-paragraph)).lexxy-content__table-wrapper {
+    margin-block-end: -7px;
+
+    > table {
+      margin-block-end: 0;
+    }
   }
 
   /* Reserve the caret line inside the gutter. Firefox can reveal it

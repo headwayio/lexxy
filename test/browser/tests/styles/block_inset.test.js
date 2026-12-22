@@ -6,34 +6,46 @@ test.describe("Block editor inset", () => {
     await page.goto("/attachments-enabled.html")
     await editor.waitForConnected()
     await editor.content.evaluate(content => {
+      // Measure intrinsic content spacing without extra space from the minimum row count.
+      content.style.minBlockSize = "0"
       content.style.lineHeight = "1.5"
       content.style.setProperty("--lexxy-block-handle-gutter", "54px")
     })
   })
 
-  test("the first line of text follows the handle gutter as the block changes", async ({ editor }) => {
+  test("the top and bottom text insets follow the handle gutter as the block changes", async ({ editor }) => {
     for (const html of [
       "<p>Hello</p>",
+      "<h2>Start</h2><p>Last line</p>",
       "<h1>Hello</h1>",
       "<h3>Hello</h3>",
       "<ul><li>Hello</li></ul>",
       "<ol><li><h1>Hello</h1></li></ol>"
     ]) {
       await editor.setValue(html)
-      const inset = await editor.content.evaluate(content => {
-        const block = content.querySelector("span").parentElement
-        const style = getComputedStyle(block)
+      const [ top, bottom ] = await editor.content.evaluate(content => {
+        const bounds = content.getBoundingClientRect()
+        const lines = content.querySelectorAll("span")
         const context = document.createElement("canvas").getContext("2d")
-        context.font = style.font
-        const height = context.measureText("H").actualBoundingBoxAscent
-        const leading = (parseFloat(style.lineHeight) - height) / 2
-        return block.getBoundingClientRect().top - content.getBoundingClientRect().top + leading
+        function leading(block) {
+          const style = getComputedStyle(block)
+          context.font = style.font
+          const height = context.measureText("H").actualBoundingBoxAscent
+          return (parseFloat(style.lineHeight) - height) / 2
+        }
+        const first = lines[0].parentElement
+        const last = lines[lines.length - 1].parentElement
+        return [
+          first.getBoundingClientRect().top - bounds.top + leading(first),
+          bounds.bottom - last.getBoundingClientRect().bottom + leading(last)
+        ]
       })
-      expect(Math.abs(inset - 54), html).toBeLessThan(2)
+      expect(Math.abs(top - 54), html).toBeLessThan(2)
+      expect(Math.abs(bottom - 54), html).toBeLessThan(2)
     }
   })
 
-  test("the visible edge of a first divider, table, quote or code block matches the gutter", async ({ editor }) => {
+  test("both visible edges of a divider, table, quote or code block match the gutter", async ({ editor }) => {
     for (const [ html, selector ] of [
       [ "<hr>", "hr" ],
       [ "<ul><li><hr></li></ul>", "hr" ],
@@ -43,21 +55,31 @@ test.describe("Block editor inset", () => {
       [ "<pre>Hello</pre>", "code" ]
     ]) {
       await editor.setValue(html)
-      const inset = await editor.content.evaluate((content, selector) =>
-        content.querySelector(selector).getBoundingClientRect().top - content.getBoundingClientRect().top, selector)
-      expect(Math.abs(inset - 54), html).toBeLessThan(2)
+      const [ top, bottom ] = await editor.content.evaluate((content, selector) => {
+        const block = content.querySelector(selector).getBoundingClientRect()
+        const bounds = content.getBoundingClientRect()
+        return [ block.top - bounds.top, bounds.bottom - block.bottom ]
+      }, selector)
+      expect(Math.abs(top - 54), html).toBeLessThan(2)
+      expect(Math.abs(bottom - 54), html).toBeLessThan(2)
     }
   })
 
-  test("a first image and gallery account for the frame around the preview", async ({ editor }) => {
+  test("image and gallery insets include the caption and reserve the trailing caret line", async ({ editor }) => {
     const image = '<action-text-attachment content-type="image/png" url="/test.png" filename="test.png" filesize="1024" width="100" height="100"></action-text-attachment>'
     for (const html of [ image, `<div class="attachment-gallery">${image}${image}</div>` ]) {
       await editor.setValue(html)
-      const inset = await editor.content.evaluate(content => {
+      const [ top, bottom ] = await editor.content.evaluate(content => {
+        const bounds = content.getBoundingClientRect()
         const preview = content.querySelector(".attachment img")
-        return preview.getBoundingClientRect().top + parseFloat(getComputedStyle(preview).paddingTop) - content.getBoundingClientRect().top
+        const frame = content.querySelector(":scope > .attachment, :scope > .attachment-gallery")
+        return [
+          preview.getBoundingClientRect().top + parseFloat(getComputedStyle(preview).paddingTop) - bounds.top,
+          bounds.bottom - frame.getBoundingClientRect().bottom
+        ]
       })
-      expect(Math.abs(inset - 54), html).toBeLessThan(2)
+      expect(Math.abs(top - 54), html).toBeLessThan(2)
+      expect(Math.abs(bottom - 54), html).toBeLessThan(2)
     }
   })
 
@@ -69,5 +91,10 @@ test.describe("Block editor inset", () => {
       content.firstElementChild.getBoundingClientRect().top - content.getBoundingClientRect().top)
     expect(inset).toBeGreaterThan(0)
     expect(inset).toBeLessThan(16)
+    const [ top, bottom ] = await editor.content.evaluate(content => {
+      const style = getComputedStyle(content)
+      return [ style.paddingTop, style.paddingBottom ]
+    })
+    expect(bottom).toEqual(top)
   })
 })

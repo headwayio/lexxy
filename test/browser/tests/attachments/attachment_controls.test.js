@@ -182,7 +182,7 @@ test("controls respect the editor scrollport and keyboard focus reveals their at
   const viewport = await editor.content.boundingBox()
   const before = await editor.content.evaluate(element => element.scrollTop)
   await page.mouse.move(viewport.x + viewport.width / 2, viewport.y + 20)
-  await page.mouse.wheel(0, 160)
+  await page.mouse.wheel(0, Math.ceil(viewport.height))
   await expect.poll(() => editor.content.evaluate(element => element.scrollTop)).toBeGreaterThan(before)
   const play = page.getByRole("button", { name: "Play Example", exact: true })
   await expect.poll(async () => {
