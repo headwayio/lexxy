@@ -1,5 +1,6 @@
 import {
   $createTextNode,
+  $getRoot,
   $getSelection,
   $hasUpdateTag,
   $isNodeSelection,
@@ -16,6 +17,7 @@ import {
   KEY_TAB_COMMAND,
   OUTDENT_CONTENT_COMMAND,
   REDO_COMMAND,
+  SELECT_ALL_COMMAND,
   SKIP_DOM_SELECTION_TAG,
   UNDO_COMMAND
 } from "lexical"
@@ -31,35 +33,36 @@ import { $normalizeBlockContainerSelection, getListType } from "../helpers/lexic
 import { HorizontalDividerNode } from "../nodes/horizontal_divider_node"
 import { REMOVE_HIGHLIGHT_COMMAND, TOGGLE_HIGHLIGHT_COMMAND } from "../extensions/highlight_extension"
 
-const COMMANDS = [
-  "bold",
-  "italic",
-  "strikethrough",
-  "underline",
-  "link",
-  "unlink",
-  "toggleHighlight",
-  "removeHighlight",
-  "setFormatHeadingLarge",
-  "setFormatHeadingMedium",
-  "setFormatHeadingSmall",
-  "setFormatParagraph",
-  "applyHeadingFormat",
-  "clearFormatting",
-  "insertUnorderedList",
-  "insertOrderedList",
-  "insertQuoteBlock",
-  "insertCodeBlock",
-  "setCodeLanguage",
-  "insertHorizontalDivider",
-  "uploadImage",
-  "uploadFile",
-
-  "insertTable",
-
-  "undo",
-  "redo"
-]
+// Command registry. `preserveScroll` flags commands that replace DOM
+// elements or restore a prior editor state — both trigger Lexical's
+// scrollIntoViewIfNeeded and cause the page to jump without preservation.
+const COMMANDS = {
+  bold: {},
+  italic: {},
+  strikethrough: {},
+  underline: {},
+  link: {},
+  unlink: {},
+  toggleHighlight: {},
+  removeHighlight: {},
+  setFormatHeadingLarge: { preserveScroll: true },
+  setFormatHeadingMedium: { preserveScroll: true },
+  setFormatHeadingSmall: { preserveScroll: true },
+  setFormatParagraph: { preserveScroll: true },
+  applyHeadingFormat: {},
+  clearFormatting: {},
+  insertUnorderedList: { preserveScroll: true },
+  insertOrderedList: { preserveScroll: true },
+  insertQuoteBlock: { preserveScroll: true },
+  insertCodeBlock: { preserveScroll: true },
+  setCodeLanguage: {},
+  insertHorizontalDivider: {},
+  uploadImage: {},
+  uploadFile: {},
+  insertTable: {},
+  undo: { preserveScroll: true },
+  redo: { preserveScroll: true }
+}
 
 export class CommandDispatcher {
   #selectionBeforeDrag = null
@@ -372,9 +375,31 @@ export class CommandDispatcher {
   }
 
   #registerCommands() {
-    for (const command of COMMANDS) {
+    for (const [ command, options ] of Object.entries(COMMANDS)) {
       const methodName = `dispatch${capitalize(command)}`
-      this.#registerCommandHandler(command, 0, this[methodName].bind(this))
+      let handler = this[methodName].bind(this)
+
+      if (options.preserveScroll) {
+        handler = withPreservedScroll(handler)
+      }
+
+      this.#registerCommandHandler(command, 0, handler)
+    }
+
+    this.#registerCommandHandler(SELECT_ALL_COMMAND, COMMAND_PRIORITY_NORMAL, this.#handleSelectAll.bind(this))
+
+    // Keyboard Cmd+Z / Cmd+Shift+Z bypass the COMMANDS string-dispatch and go
+    // straight to Lexical's UNDO_COMMAND / REDO_COMMAND. Register HIGH-priority
+    // handlers on those commands too so the scroll position is preserved
+    // regardless of whether undo was triggered from the toolbar button or the
+    // keyboard shortcut. Returning false lets Lexical's history plugin still
+    // run at normal priority.
+    for (const cmd of [ UNDO_COMMAND, REDO_COMMAND ]) {
+      this.#registerCommandHandler(cmd, COMMAND_PRIORITY_HIGH, () => {
+        const y = window.scrollY
+        queueMicrotask(() => window.scrollTo(window.scrollX, y))
+        return false
+      })
     }
   }
 
@@ -496,6 +521,56 @@ export class CommandDispatcher {
     return event.dataTransfer?.types.some((type) => type.startsWith("application/x-lexxy-"))
   }
 
+  #handleSelectAll(event) {
+    if (!this.editorElement.supportsBlockEditing) return false
+    const selection = $getSelection()
+    if (!$isRangeSelection(selection)) return false
+
+    // If the entire document is already selected, escalate to block select mode.
+    // Check if selection spans from the root's first to last position.
+    if (!selection.isCollapsed()) {
+      const root = $getRoot()
+      const { anchor, focus } = selection
+      const first = root.getFirstDescendant()
+      const last = root.getLastDescendant()
+      const isAtStart = first && (anchor.key === first.getKey() && anchor.offset === 0
+        || anchor.key === root.getKey() && anchor.offset === 0)
+      const lastSize = last?.getTextContentSize?.() ?? root.getChildrenSize()
+      const isAtEnd = last && (focus.key === last.getKey() && focus.offset === lastSize
+        || focus.key === root.getKey() && focus.offset === root.getChildrenSize())
+      if (isAtStart && isAtEnd) {
+        event.preventDefault()
+        this.editorElement.selectAllBlocks?.()
+        return true
+      }
+    }
+
+    // Inside a code block: first Cmd+A selects code content,
+    // second escalates to block select
+    if (this.selection.isInsideCodeBlock) {
+      const anchorNode = selection.anchor.getNode()
+      let codeNode = anchorNode
+      while (codeNode && !(codeNode instanceof CodeNode)) {
+        codeNode = codeNode.getParent()
+      }
+      if (codeNode) {
+        const codeText = codeNode.getTextContent()
+        const selectedText = selection.getTextContent()
+        if (selectedText === codeText && !selection.isCollapsed()) {
+          event.preventDefault()
+          this.editorElement.selectAllBlocks?.()
+          return true
+        }
+
+        event.preventDefault()
+        codeNode.select(0, codeNode.getChildrenSize())
+        return true
+      }
+    }
+
+    return false
+  }
+
   #handleTabKey(event) {
     if (this.selection.isInsideList) {
       return this.#handleTabForList(event)
@@ -541,4 +616,16 @@ function $linkSelectedText(url, selection) {
 
 function capitalize(str) {
   return str.charAt(0).toUpperCase() + str.slice(1)
+}
+
+// Wraps a handler so the page scroll position is saved before and restored
+// after Lexical's DOM reconciliation (which calls scrollIntoViewIfNeeded).
+// The microtask fires after reconciliation but before the browser repaints.
+function withPreservedScroll(handler) {
+  return (...args) => {
+    const y = window.scrollY
+    const result = handler(...args)
+    queueMicrotask(() => window.scrollTo(window.scrollX, y))
+    return result
+  }
 }

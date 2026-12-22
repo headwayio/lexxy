@@ -16,6 +16,17 @@ export default class Extensions {
     return this.enabledExtensions.flatMap(extension => extension.nodeControls)
   }
 
+  // Look up an enabled extension instance by its class. Returns null if not
+  // enabled. Lets elements dispatch to an extension without re-running an
+  // instanceof filter at every call site.
+  get(klass) {
+    return this.enabledExtensions.find(ext => ext instanceof klass) ?? null
+  }
+
+  initializeEditors() {
+    this.enabledExtensions.forEach(ext => ext.initializeEditor?.())
+  }
+
   initializeToolbars() {
     const toolbar = this.#lexxyToolbar
     if (!toolbar) return
