@@ -1,62 +1,129 @@
-import { nextFrame } from "../helpers/timing_helpers"
+import { nextFrame } from "../helpers/timing_helper"
+import { ListenerBin, registerEventListener } from "../helpers/listener_helper"
+import { focusWithoutNeedlessScroll, handleRollingTabIndex, isKeyboardActivation, trapFocusAtTabBoundary } from "../helpers/accessibility_helper"
 
 export class ToolbarDropdown extends HTMLElement {
+  #listeners = new ListenerBin()
+  #shouldReturnFocusToTrigger = false
+
   connectedCallback() {
-    this.container = this.closest("details")
-
-    this.container.addEventListener("toggle", this.#handleToggle)
-    this.container.addEventListener("keydown", this.#handleKeyDown)
-
-    this.#onToolbarEditor(this.initialize.bind(this))
+    this.#onHostEditor(() => {
+      this.#registerListeners()
+      this.editorReady()
+    })
   }
 
   disconnectedCallback() {
-    this.container?.removeEventListener("toggle", this.#handleToggle)
-    this.container?.removeEventListener("keydown", this.#handleKeyDown)
+    this.#listeners.dispose()
   }
 
-  get toolbar() {
-    return this.closest("lexxy-toolbar")
+  editorReady() {}
+  onOpen() {}
+  onClose() {}
+
+  get trigger() {
+    return this.querySelector(":scope > [data-dropdown-trigger]")
+  }
+
+  get panel() {
+    return this.querySelector(":scope > [data-dropdown-panel]")
+  }
+
+  get host() {
+    return this.closest("lexxy-toolbar, lexxy-table-tools")
   }
 
   get editorElement() {
-    return this.toolbar.editorElement
+    return this.host?.editorElement
   }
 
   get editor() {
-    return this.toolbar.editor
+    return this.host?.editor
   }
 
-  initialize() {
-    // Any post-editor initialization
+  get isOpen() {
+    return this.panel.hidden === false
   }
 
-  close() {
-    this.editor.focus()
-    this.container.open = false
+  get isClosed() {
+    return !this.isOpen
   }
 
-  async #onToolbarEditor(callback) {
-    await this.toolbar.editorElement
-    callback()
+  track(...listeners) {
+    this.#listeners.track(...listeners)
   }
 
-  #handleToggle = () => {
-    if (this.container.open) {
-      this.#handleOpen()
+  open() {
+    if (this.isOpen) return
+    this.trigger.ariaExpanded = true
+    this.panel.hidden = false
+    this.onOpen()
+    this.#focusFirstInteractive()
+  }
+
+  close({ focusEditor = true } = {}) {
+    if (focusEditor) this.editor?.focus()
+
+    if (this.isClosed) return
+    this.trigger.ariaExpanded = false
+    this.panel.hidden = true
+    this.onClose()
+  }
+
+  #registerListeners() {
+    this.#listeners.track(
+      registerEventListener(this, "keydown", this.#handleKeyDown),
+      registerEventListener(this.trigger, "click", this.#handleTriggerClick)
+    )
+  }
+
+  #handleTriggerClick = (event) => {
+    if (this.isOpen) {
+      this.close({ focusEditor: false })
+    } else if (this.trigger.ariaDisabled !== "true") {
+      this.#shouldReturnFocusToTrigger = this.#isOpenedFromHost(event)
+      this.host?.closeDropdowns({ except: this })
+      this.open()
     }
   }
 
-  async #handleOpen() {
-    this.#interactiveElements[0].focus()
-    this.#resetTabIndexValues()
+  #isOpenedFromHost(event) {
+    return isKeyboardActivation(event) && this.host?.contains(document.activeElement)
+  }
+
+  async #onHostEditor(callback) {
+    if (!this.host) return
+
+    await this.host.getEditorElement()
+    if (this.isConnected && this.host) callback()
   }
 
   #handleKeyDown = (event) => {
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && this.isOpen) {
+      event.preventDefault()
       event.stopPropagation()
-      this.close()
+      this.close({ focusEditor: !this.#shouldReturnFocusToTrigger })
+      if (this.#shouldReturnFocusToTrigger && this.trigger) focusWithoutNeedlessScroll(this.trigger)
+    } else if (this.isOpen && this.panel.role === "dialog") {
+      trapFocusAtTabBoundary(this.panel, event)
+    } else if (this.#isNavigatingMenu(event)) {
+      event.stopPropagation()
+      handleRollingTabIndex(this.#buttons, event, { orientation: "both", wrap: true })
     }
+  }
+
+  #isNavigatingMenu(event) {
+    return this.panel.role === "menu" && this.panel.contains(event.target)
+  }
+
+  async #focusFirstInteractive() {
+    // Ask for the ring explicitly: opening the menu with the mouse otherwise leaves the
+    // first item focused without a focus ring, since focus() inherits the mouse modality.
+    // A shortcut can open the dropdown with the toolbar scrolled away, and then focusing
+    // the item is what brings it on screen.
+    const element = this.#interactiveElements[0]
+    if (element) focusWithoutNeedlessScroll(element, { focusVisible: true })
+    if (this.panel.role === "menu") await this.#resetTabIndexValues()
   }
 
   async #resetTabIndexValues() {
@@ -67,11 +134,11 @@ export class ToolbarDropdown extends HTMLElement {
   }
 
   get #interactiveElements() {
-    return Array.from(this.querySelectorAll("button, input"))
+    return Array.from(this.panel.querySelectorAll("button, input"))
   }
 
   get #buttons() {
-    return Array.from(this.querySelectorAll("button"))
+    return Array.from(this.panel.querySelectorAll("button"))
   }
 }
 

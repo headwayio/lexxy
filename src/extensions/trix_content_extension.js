@@ -1,10 +1,9 @@
-import { defineExtension } from "lexical"
-import { CodeNode, normalizeCodeLang } from "@lexical/code"
+import { $createParagraphNode, defineExtension } from "lexical"
+import { CodeNode } from "@lexical/code"
 import { extendConversion, extendTextNodeConversion } from "../helpers/lexical_helper"
+import { importedCodeLanguage } from "../helpers/code_language_helper"
 import { $applyHighlightStyle } from "./highlight_extension"
 import LexxyExtension from "./lexxy_extension"
-
-const TRIX_LANGUAGE_ATTR = "language"
 
 export class TrixContentExtension extends LexxyExtension {
 
@@ -22,7 +21,7 @@ export class TrixContentExtension extends LexxyExtension {
             priority: 1
           }),
           span: (element) => onlyStyledElements(element, {
-            conversion: extendTextNodeConversion("mark", $applyHighlightStyle),
+            conversion: extendTextNodeConversion("span", $applyHighlightStyle),
             priority: 1
           }),
           strong: (element) => onlyStyledElements(element, {
@@ -36,11 +35,30 @@ export class TrixContentExtension extends LexxyExtension {
           pre: (element) => onlyPreLanguageElements(element, {
             conversion: extendConversion(CodeNode, "pre", $applyLanguage),
             priority: 1
+          }),
+          div: (element) => onlyBlankLineDivs(element, {
+            conversion: () => ({ node: $createParagraphNode() }),
+            priority: 1
           })
         }
       }
     })
   }
+}
+
+// Trix writes a blank line as <div><br></div>. Lexical has no importer for <div>,
+// and it drops a <br> that is a block's only child, so the blank line would
+// vanish and the paragraphs around it would run together. An empty paragraph is
+// how Lexxy writes a blank line, so load each one as that. List items and quotes
+// are left alone: a paragraph can't sit inside them.
+function onlyBlankLineDivs(element, conversion) {
+  const children = Array.from(element.childNodes).filter((node) => !isIgnorableNode(node))
+  const isBlankLine = children.length === 1 && children[0].nodeName === "BR"
+  return isBlankLine && !element.closest("li, blockquote") ? conversion : null
+}
+
+function isIgnorableNode(node) {
+  return node.nodeType === Node.COMMENT_NODE || (node.nodeType === Node.TEXT_NODE && node.textContent.trim() === "")
 }
 
 function onlyStyledElements(element, conversion) {
@@ -54,10 +72,9 @@ function $applyStrikethrough(textNode) {
 }
 
 function onlyPreLanguageElements(element, conversion) {
-  return element.hasAttribute(TRIX_LANGUAGE_ATTR) ? conversion : null
+  return !element.hasAttribute("data-language") && importedCodeLanguage(element) ? conversion : null
 }
 
 function $applyLanguage(conversionOutput, element) {
-  const language = normalizeCodeLang(element.getAttribute(TRIX_LANGUAGE_ATTR))
-  conversionOutput.node.setLanguage(language)
+  conversionOutput.node.setLanguage(importedCodeLanguage(element))
 }

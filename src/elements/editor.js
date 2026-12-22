@@ -1,39 +1,57 @@
-import { $addUpdateTag, $createParagraphNode, $getRoot, $getSelection, $isElementNode, $isLineBreakNode, $isRangeSelection, $isTextNode, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_NORMAL, KEY_ENTER_COMMAND, SKIP_DOM_SELECTION_TAG, TextNode, mergeRegister } from "lexical"
+import { $addUpdateTag, $createParagraphNode, $getRoot, $getSelection, $hasUpdateTag, $isElementNode, $isLineBreakNode, $isRangeSelection, $isTextNode, $onUpdate, CAN_REDO_COMMAND, CAN_UNDO_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_NORMAL, KEY_ENTER_COMMAND, PASTE_TAG, SKIP_DOM_SELECTION_TAG, TextNode } from "lexical"
 import { buildEditorFromExtensions } from "@lexical/extension"
 import { ListItemNode, ListNode, registerList } from "@lexical/list"
 import { AutoLinkNode, LinkNode } from "@lexical/link"
-import { $getNearestNodeOfType } from "@lexical/utils"
 import { registerPlainText } from "@lexical/plain-text"
 import { HeadingNode, QuoteNode, registerRichText } from "@lexical/rich-text"
-import { $generateHtmlFromNodes, $generateNodesFromDOM } from "@lexical/html"
-import { CodeHighlightNode, CodeNode, registerCodeHighlighting } from "@lexical/code"
-import { TRANSFORMERS, registerMarkdownShortcuts } from "@lexical/markdown"
+import { $generateDOMFromNodes, $generateNodesFromDOM as $generateLexicalNodesFromDOM } from "@lexical/html"
+import { filterDisallowedAttachmentNodes } from "../helpers/attachment_filter_helper"
+import { $filterDisallowedCode, $removeInlineCodeFormat, $replaceCodeNodeWithParagraphs } from "../helpers/code_filter_helper"
+import { $convertInlineImageDataURIs } from "../helpers/inline_image_uri_helper"
+import { $decodeCollapsibleSpaces } from "../helpers/collapsible_spaces_helper"
+import { CodeHighlightNode, CodeNode } from "@lexical/code"
+import { CODE, INLINE_CODE, TRANSFORMERS, registerMarkdownShortcuts } from "@lexical/markdown"
+import { HORIZONTAL_DIVIDER } from "../editor/markdown/horizontal_divider_transformer"
 import { registerMarkdownLeadingTagHandler } from "../editor/markdown/leading_tag_handler"
-import { createEmptyHistoryState, registerHistory } from "@lexical/history"
 
 import theme from "../config/theme"
 import { HorizontalDividerNode } from "../nodes/horizontal_divider_node"
+import CaptionEditor from "../editor/attachments/caption_editor"
+import NodeControls from "../editor/node_controls"
+import { UploadRequests } from "../editor/attachments/upload_requests"
 import { CommandDispatcher } from "../editor/command_dispatcher"
 import Selection from "../editor/selection"
-import { createElement, dispatch, generateDomId, parseHtml } from "../helpers/html_helper"
-import { isAttachmentSpacerTextNode } from "../helpers/lexical_helper"
-import { sanitize } from "../helpers/sanitization_helper"
+import { createElement, dispatch, generateDomId, parseHtml, stripTrailingCodeBlockNewlines, trimLinkAddresses } from "../helpers/html_helper"
+import { isAttachmentSpacerTextNode, isEditorFocused } from "../helpers/lexical_helper"
+import { ListenerBin, registerEventListener } from "../helpers/listener_helper"
 import LexicalToolbar from "./toolbar"
+import HeadingDropdown from "./dropdown/heading"
+import AriaAttributes from "../editor/aria_attributes"
 import Configuration from "../editor/configuration"
 import Contents from "../editor/contents"
 import Clipboard from "../editor/clipboard"
+import EditorSanitizer from "../editor/sanitizer"
 import Extensions from "../editor/extensions"
 import { BrowserAdapter } from "../editor/adapters/browser_adapter"
-import { getHighlightStyles } from "../helpers/format_helper"
+import { normalizeColorButtons } from "../helpers/format_helper"
+import { styleResolverRoot } from "../helpers/style_resolver_root"
 
 import { CustomActionTextAttachmentNode } from "../nodes/custom_action_text_attachment_node"
-import { exportTextNodeDOM } from "../helpers/text_node_export_helper"
+import { exportCodeHighlightNodeDOM, exportTextNodeDOM } from "../helpers/text_node_export_helper"
 import { ProvisionalParagraphExtension } from "../extensions/provisional_paragraph_extension"
+import { CodeHighlightingExtension } from "../extensions/code_highlighting_extension"
 import { HighlightExtension } from "../extensions/highlight_extension"
 import { TrixContentExtension } from "../extensions/trix_content_extension"
 import { TablesExtension } from "../extensions/tables_extension"
+import { RewritableHistoryExtension } from "../extensions/rewritable_history_extension.js"
 import { AttachmentsExtension } from "../extensions/attachments_extension.js"
 import { FormatEscapeExtension } from "../extensions/format_escape_extension.js"
+import { LinkOpenerExtension } from "../extensions/link_opener_extension.js"
+import { LinkMergingExtension } from "../extensions/link_merging_extension.js"
+import { PreventLexicalTripleClickExtension } from "../extensions/prevent_lexical_triple_click_extension.js"
+import { CustomAttachmentDragAndDropExtension } from "../extensions/custom_attachment_drag_and_drop_extension.js"
+import { LineSeparatorsExtension } from "../extensions/line_separators_extension.js"
+import { nextFrame } from "../helpers/timing_helper.js"
 
 
 export class LexicalEditorElement extends HTMLElement {
@@ -41,26 +59,46 @@ export class LexicalEditorElement extends HTMLElement {
   static debug = false
   static commands = [ "bold", "italic", "strikethrough" ]
 
-  static observedAttributes = [ "connected", "required" ]
+  static observedAttributes = [ "autocapitalize", "connected", "required" ]
 
   #initialValue = ""
-  #validationTextArea = document.createElement("textarea")
-  #editorInitializedRafId = null
+  #hasLiveEditor = false
+  #previousInternalFormValue = null
+
+  #initializeEventDispatched = false
+  #editorInitializedDispatched = false
+  #focusRequested = false
+  #listeners = new ListenerBin()
   #disposables = []
+  #historyState = { undo: false, redo: false }
+
+  #ariaAttributes = new AriaAttributes(this)
+  #validity = new Map()
+  #validationTextArea = document.createElement("textarea")
+  #uploadRequests
+  #liveRegion
 
   constructor() {
     super()
     this.internals = this.attachInternals()
     this.internals.role = "presentation"
+    this.#upgradeValueProperty()
+  }
+
+  get uploadRequests() {
+    return this.#uploadRequests
   }
 
   connectedCallback() {
     this.id ||= generateDomId("lexxy-editor")
     this.config = new Configuration(this)
     this.extensions = new Extensions(this)
+    this.#disposables.push(this.extensions)
 
     this.editor = this.#createEditor()
+    this.#hasLiveEditor = true
     this.#disposables.push(this.editor)
+    this.#disposables.push(this.#ariaAttributes, this.#listeners)
 
     this.contents = new Contents(this)
     this.#disposables.push(this.contents)
@@ -69,51 +107,77 @@ export class LexicalEditorElement extends HTMLElement {
     this.#disposables.push(this.selection)
 
     this.clipboard = new Clipboard(this)
+    this.#disposables.push(this.clipboard)
+
+    this.#liveRegion = this.querySelector("lexxy-live-region") ?? createElement("lexxy-live-region")
+    this.append(this.#liveRegion)
+    this.#disposables.push(this.#liveRegion)
+
     this.adapter = new BrowserAdapter()
+    this.#uploadRequests = new UploadRequests()
 
     const commandDispatcher = CommandDispatcher.configureFor(this)
     this.#disposables.push(commandDispatcher)
 
     this.#initialize()
 
-    this.#scheduleEditorInitializedDispatch()
     this.toggleAttribute("connected", true)
 
-    this.#handleAutofocus()
-
-    this.valueBeforeDisconnect = null
+    requestAnimationFrame(() => {
+      this.#mountRoot()
+      this.#handleAutofocus()
+      this.#handleRequestedFocus()
+      this.#dispatchInitialize()
+    })
   }
 
   disconnectedCallback() {
-    this.#cancelEditorInitializedDispatch()
+    this.#focusRequested = false
+    this.#initializeEventDispatched = false
+    this.#editorInitializedDispatched = false
+    this.currentlyFocused = false
+
+    this.#previousInternalFormValue = null
     this.valueBeforeDisconnect = this.value
+
+    this.#clearCachedValues()
     this.#reset() // Prevent hangs with Safari when morphing
+    this.#hasLiveEditor = false
   }
 
   attributeChangedCallback(name, oldValue, newValue) {
-    if (name === "connected" && this.isConnected && oldValue != null && oldValue !== newValue) {
-      requestAnimationFrame(() => this.#reconnect())
-    }
-
-    if (name === "required" && this.isConnected) {
-      this.#validationTextArea.required = this.hasAttribute("required")
-      this.#setValidity()
+    if (typeof this[`${name}ChangedCallback`] === "function") {
+      this[`${name}ChangedCallback`](oldValue, newValue)
     }
   }
 
+  autocapitalizeChangedCallback() {
+    if (this.editorContentElement) {
+      this.#transferAttributeToContentEditable(this.editorContentElement, "autocapitalize")
+    }
+  }
+
+  connectedChangedCallback(oldValue, newValue) {
+    if (this.isConnected && oldValue != null && oldValue !== newValue) {
+      requestAnimationFrame(() => this.#reconnect())
+    }
+  }
+
+  requiredChangedCallback() {
+    this.#ariaAttributes.refreshRequired()
+    if (this.isConnected) this.#requestValidityRefresh()
+  }
+
   formResetCallback() {
+    this.#ariaAttributes.resetValidation()
     this.value = this.#initialValue
     this.editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined)
   }
 
   toString() {
-    if (this.cachedStringValue == null) {
-      this.editor?.getEditorState().read(() => {
-        this.cachedStringValue = $getReadableTextContent($getRoot())
-      })
-    }
-
-    return this.cachedStringValue
+    return this.cachedStringValue ??= this.editor?.read(() => {
+      return $getReadableTextContent($getRoot())
+    })
   }
 
   get form() {
@@ -122,6 +186,36 @@ export class LexicalEditorElement extends HTMLElement {
 
   get name() {
     return this.getAttribute("name")
+  }
+
+  get required() {
+    return this.hasAttribute("required")
+  }
+
+  get validity() {
+    return this.internals.validity
+  }
+
+  get validationMessage() {
+    return this.internals.validationMessage
+  }
+
+  setCustomValidity(message) {
+    this.#validationTextArea.setCustomValidity(message)
+    this.#refreshValidity()
+  }
+
+  checkValidity() {
+    return this.internals.checkValidity()
+  }
+
+  reportValidity() {
+    return this.internals.reportValidity()
+  }
+
+  setElementValidity(key, flags, message) {
+    this.#validity.set(key, { flags, message })
+    this.#requestValidityRefresh()
   }
 
   get toolbarElement() {
@@ -134,11 +228,18 @@ export class LexicalEditorElement extends HTMLElement {
   get baseExtensions() {
     return [
       ProvisionalParagraphExtension,
+      CodeHighlightingExtension,
       HighlightExtension,
       TrixContentExtension,
       TablesExtension,
+      RewritableHistoryExtension,
       AttachmentsExtension,
-      FormatEscapeExtension
+      FormatEscapeExtension,
+      LinkOpenerExtension,
+      LinkMergingExtension,
+      PreventLexicalTripleClickExtension,
+      CustomAttachmentDragAndDropExtension,
+      LineSeparatorsExtension
     ]
   }
 
@@ -148,6 +249,48 @@ export class LexicalEditorElement extends HTMLElement {
 
   get blobUrlTemplate() {
     return this.dataset.blobUrlTemplate
+  }
+
+  get permittedAttachmentTypes() {
+    const raw = this.config.get("permittedAttachmentTypes")
+    if (raw == null) {
+      return null
+    } else {
+      const tokens = Array.isArray(raw) ? raw : String(raw).split(/\s+/)
+      return Object.freeze(tokens.filter(t => t && t !== "false"))
+    }
+  }
+
+  permitsAttachmentContentType(contentType) {
+    if (!this.supportsAttachments) {
+      return false
+    } else {
+      const list = this.permittedAttachmentTypes
+      return list === null || list.includes(contentType)
+    }
+  }
+
+  acceptsFile(file) {
+    return dispatch(this, "lexxy:file-accept", { file }, true)
+  }
+
+  announce(message) {
+    if (message) {
+      if (typeof document.ariaNotify === "function") {
+        document.ariaNotify(message, { priority: "high" })
+      } else {
+        this.#liveRegion?.announce(message)
+      }
+    }
+  }
+
+  $generateNodesFromDOM(doc, { editor = this.editor } = {}) {
+    stripTrailingCodeBlockNewlines(doc)
+    trimLinkAddresses(doc)
+    let nodes = $generateLexicalNodesFromDOM(editor, doc)
+    $decodeCollapsibleSpaces(nodes)
+    if ($hasUpdateTag(PASTE_TAG)) nodes = $convertInlineImageDataURIs(nodes, this)
+    return $filterDisallowedCode(filterDisallowedAttachmentNodes(nodes, this), this)
   }
 
   get isEmpty() {
@@ -170,6 +313,18 @@ export class LexicalEditorElement extends HTMLElement {
     return this.config.get("attachments")
   }
 
+  get supportsCodeBlocks() {
+    return this.supportsRichText && this.config.get("codeBlocks")
+  }
+
+  get supportsInlineCode() {
+    return this.supportsRichText && this.config.get("inlineCode")
+  }
+
+  get supportsRemoteImages() {
+    return this.config.get("remoteImages")
+  }
+
   get supportsMarkdown() {
     return this.supportsRichText && this.config.get("markdown")
   }
@@ -182,14 +337,17 @@ export class LexicalEditorElement extends HTMLElement {
     return this.config.get("richText")
   }
 
+  get supportsTables() {
+    return this.supportsRichText && this.config.get("tables")
+  }
+
   registerAdapter(adapter) {
     this.adapter = adapter
 
     if (!this.editor) return
 
-    this.#cancelEditorInitializedDispatch()
     this.#dispatchEditorInitialized()
-    this.#dispatchAttributesChange()
+    this.dispatchAttributesChange()
   }
 
   freezeSelection() {
@@ -200,8 +358,8 @@ export class LexicalEditorElement extends HTMLElement {
     this.adapter.thaw()
   }
 
-  dispatchAttributesChange() {
-    this.#dispatchAttributesChange()
+  dispatchAttributesChange(editorState = this.editor.getEditorState()) {
+    this.adapter.dispatchAttributesChange(editorState)
   }
 
   dispatchEditorInitialized() {
@@ -218,39 +376,83 @@ export class LexicalEditorElement extends HTMLElement {
   }
 
   focus() {
-    this.editor.focus(() => this.#onFocus())
+    if (this.#isRootMounted) {
+      this.#focusEditor()
+    } else if (this.isConnected) {
+      this.#focusRequested = true
+    }
   }
 
-  get value() {
-    if (!this.cachedValue) {
-      this.editor?.getEditorState().read(() => {
-        this.cachedValue = sanitize($generateHtmlFromNodes(this.editor, null))
-      })
-    }
+  get #isRootMounted() {
+    return this.isConnected && !!this.editor?.getRootElement()
+  }
 
-    return this.cachedValue
+  #focusEditor() {
+    // `editor.focus()` commits a reconciler update to position the cursor.
+    // Skip if the contenteditable already owns focus — the update would be a
+    // no-op but still triggers a full style/layout pass on pages with large
+    // DOMs.
+    if (!this.#isContentFocused) {
+      this.editor.focus(() => this.#onFocus())
+    }
+  }
+
+  get #isContentFocused() {
+    return !!this.editor && isEditorFocused(this.editor)
+  }
+
+  // Until the editor connects, and after it disconnects, there's no live editor to
+  // read or write. The value is kept to load on connect, as #loadInitialValue does
+  // with the one saved on disconnect, so frameworks can set it before inserting
+  // the element, the way they do with built-in form controls.
+  get value() {
+    if (!this.#hasLiveEditor) return this.valueBeforeDisconnect ?? this.getAttribute("value") ?? ""
+
+    return this.cachedValue ??= this.#readSanitizedEditorValue()
   }
 
   set value(html) {
+    if (!this.#hasLiveEditor) {
+      // A nullish value clears the editor, as it does when connected, rather than
+      // falling back to the value attribute.
+      this.valueBeforeDisconnect = html ?? ""
+      return
+    }
+
+    const editorHasFocus = this.#isContentFocused
+
     this.editor.update(() => {
-      $addUpdateTag(SKIP_DOM_SELECTION_TAG)
-      const root = $getRoot()
-      root.clear()
-      root.append(...this.#parseHtmlIntoLexicalNodes(html))
-      root.selectEnd()
+      if (editorHasFocus) {
+        // Address Safari inconsistently placing the cursor in the contenteditable by forcing focus back onto the editor
+        // Use direct `editor.focus` to bypass the pre-existing focus optimization and skip the callback
+        $onUpdate(() => this.editor.focus())
+      } else {
+        $addUpdateTag(SKIP_DOM_SELECTION_TAG)
+      }
 
+
+      this.#setEditorHtml(html)
       this.#toggleEmptyStatus()
-
-      // The first time you set the value, when the editor is empty, it seems to leave Lexical
-      // in an inconsistent state until, at least, you focus. You can type but adding attachments
-      // fails because no root node detected. This is a workaround to deal with the issue.
-      requestAnimationFrame(() => this.editor?.update(() => { }))
-    })
+    }, { discrete: true })
   }
 
-  #parseHtmlIntoLexicalNodes(html) {
+  get canUndo() {
+    return this.#historyState.undo
+  }
+
+  get canRedo() {
+    return this.#historyState.redo
+  }
+
+  #readSanitizedEditorValue() {
+    return this.editor?.read(() => {
+      return withoutEmptyParagraph(this.sanitizer.sanitize($generateHtmlWithoutExportArtifacts(this.editor)))
+    }) ?? null
+  }
+
+  #parseHtmlIntoLexicalNodes(html, { editor = this.editor } = {}) {
     if (!html) html = "<p></p>"
-    const nodes = $generateNodesFromDOM(this.editor, parseHtml(`${html}`))
+    const nodes = this.$generateNodesFromDOM(parseHtml(`${html}`), { editor })
 
     return nodes
       .filter(this.#isNotWhitespaceOnlyNode)
@@ -277,18 +479,32 @@ export class LexicalEditorElement extends HTMLElement {
   }
 
   #initialize() {
-    this.#synchronizeWithChanges()
     this.#registerComponents()
     this.#handleEnter()
     this.#registerFocusEvents()
+    this.#registerHistoryEvents()
+    this.#registerFileAcceptFilter()
     this.#attachDebugHooks()
     this.#attachToolbar()
-    this.#loadInitialValue()
-    this.#resetBeforeTurboCaches()
+
+    this.#setInternalFormValue(this.value, { suppressEvent: true })
+    this.#synchronizeWithChanges()
+  }
+
+  #registerFileAcceptFilter() {
+    this.#listeners.track(
+      registerEventListener(this, "lexxy:file-accept", (event) => {
+        if (!this.permitsAttachmentContentType(event.detail.file.type)) {
+          event.preventDefault()
+        }
+      })
+    )
   }
 
   #createEditor() {
+    const cachedContentElement = this.#removeCachedEditorContentElement()
     this.editorContentElement ||= this.#createEditorContentElement()
+    this.#ariaAttributes.connect(this.editorContentElement, { cachedContentElement })
     this.appendChild(this.editorContentElement)
 
     const editor = buildEditorFromExtensions({
@@ -297,15 +513,25 @@ export class LexicalEditorElement extends HTMLElement {
       theme: theme,
       nodes: this.#lexicalNodes,
       html: {
-        export: new Map([ [ TextNode, exportTextNodeDOM ] ])
-      }
+        export: new Map([ [ TextNode, exportTextNodeDOM ], [ CodeHighlightNode, exportCodeHighlightNodeDOM ] ])
+      },
+      $initialEditorState: (editor) => {
+        this.#configureSanitizer(editor)
+        this.#loadInitialValue(editor)
+      },
     },
       ...this.extensions.lexicalExtensions
     )
 
-    editor.setRootElement(this.editorContentElement)
-
     return editor
+  }
+
+  // Toggling editable around setRootElement skips Lexical's DOM-selection sync,
+  // which would otherwise steal focus from elsewhere on the page.
+  #mountRoot() {
+    this.editor.setEditable(false)
+    this.editor.setRootElement(this.editorContentElement)
+    this.editor.setEditable(true)
   }
 
   get #lexicalNodes() {
@@ -328,91 +554,127 @@ export class LexicalEditorElement extends HTMLElement {
     return nodes
   }
 
+  // A restored Turbo snapshot carries the content element the cached page had built,
+  // with its stale content and state. Start from a fresh one instead.
+  #removeCachedEditorContentElement() {
+    const cachedContentElement = this.querySelector(":scope > .lexxy-editor__content")
+    cachedContentElement?.remove()
+    return cachedContentElement
+  }
+
   #createEditorContentElement() {
     const editorContentElement = createElement("div", {
+      id: `${this.id}-content`,
       classList: "lexxy-editor__content",
       contenteditable: true,
-      autocapitalize: "none",
       role: "textbox",
-      "aria-multiline": true,
-      "aria-label": this.#labelText,
       placeholder: this.getAttribute("placeholder")
     })
-    editorContentElement.id = `${this.id}-content`
-    this.#ariaAttributes.forEach(attribute => editorContentElement.setAttribute(attribute.name, attribute.value))
 
-    if (this.getAttribute("tabindex")) {
-      editorContentElement.setAttribute("tabindex", this.getAttribute("tabindex"))
-      this.removeAttribute("tabindex")
-    } else {
-      editorContentElement.setAttribute("tabindex", 0)
-    }
+    this.#transferAttributeToContentEditable(editorContentElement, "autocapitalize")
+    this.#transferAttributeToContentEditable(editorContentElement, "tabindex", { defaultValue: 0, removeSource: true })
 
     return editorContentElement
   }
 
-  get #labelText() {
-    return Array.from(this.internals.labels).map(label => label.textContent).join(" ")
+  #transferAttributeToContentEditable(element, qualifiedName, { defaultValue = null, removeSource = false } = {}) {
+    if (this.hasAttribute(qualifiedName)) {
+      element.setAttribute(qualifiedName, this.getAttribute(qualifiedName))
+    } else if (defaultValue !== null) {
+      element.setAttribute(qualifiedName, defaultValue)
+    } else {
+      element.removeAttribute(qualifiedName)
+    }
+
+    if (removeSource) this.removeAttribute(qualifiedName)
   }
 
-  get #ariaAttributes() {
-    return Array.from(this.attributes).filter(attribute => attribute.name.startsWith("aria-"))
-  }
-
-  set #internalFormValue(html) {
-    const changed = this.#internalFormValue !== undefined && this.#internalFormValue !== this.value
+  #setInternalFormValue(html, { suppressEvent = false } = {}) {
+    const changed = html !== this.#previousInternalFormValue
 
     this.internals.setFormValue(html)
-    this._internalFormValue = html
-    this.#validationTextArea.value = this.isEmpty ? "" : html
+    this.#previousInternalFormValue = html
 
-    if (changed) {
+    if (changed && !suppressEvent) {
       dispatch(this, "lexxy:change")
     }
   }
 
-  get #internalFormValue() {
-    return this._internalFormValue
+  #loadInitialValue(editor) {
+    const initialHtml = this.valueBeforeDisconnect ?? (this.getAttribute("value") || "<p><br></p>")
+
+    this.#initialValue = initialHtml
+    this.#setEditorHtml(initialHtml, { editor })
   }
 
-  #loadInitialValue() {
-    const initialHtml = this.valueBeforeDisconnect || this.getAttribute("value") || "<p></p>"
-    this.value = this.#initialValue = initialHtml
-  }
-
-  #resetBeforeTurboCaches() {
-    document.addEventListener("turbo:before-cache", this.#handleTurboBeforeCache)
-  }
-
-  #handleTurboBeforeCache = (event) => {
-    this.#reset()
+  #setEditorHtml(html, { editor = this.editor } = {}) {
+    $getRoot()
+      .clear()
+      .selectEnd()
+      .insertNodes(this.#parseHtmlIntoLexicalNodes(html, { editor }))
+    $adoptFormatOfCaret()
   }
 
   #synchronizeWithChanges() {
-    this.#addUnregisterHandler(this.editor.registerUpdateListener(({ editorState }) => {
-      this.#clearCachedValues()
-      this.#internalFormValue = this.value
+    this.#listeners.track(this.editor.registerUpdateListener(({ editorState, dirtyElements, dirtyLeaves }) => {
+      // Reading the value serializes and sanitizes the whole document. Only
+      // invalidate the cache when a node actually changed, so an update that
+      // just moved the selection reuses it instead of re-serializing.
+      if (dirtyElements.size > 0 || dirtyLeaves.size > 0) this.#clearCachedValues()
+      this.#setInternalFormValue(this.value)
       this.#toggleEmptyStatus()
-      this.#setValidity()
-      this.#dispatchAttributesChange()
+      this.#requestValidityRefresh()
+      this.dispatchAttributesChange(editorState)
     }))
+  }
+
+  async #requestValidityRefresh() {
+    await nextFrame()
+
+    if (this.isConnected) this.#refreshValidity()
+  }
+
+  #refreshValidity() {
+    this.#refreshInternalValidity()
+    const { validity, message } = this.#calculateValidity()
+    this.internals.setValidity(validity, message, this.editorContentElement ?? undefined)
+    this.#ariaAttributes.refreshValidity()
+  }
+
+  #refreshInternalValidity() {
+    if (this.editorContentElement) {
+      this.#validationTextArea.required = this.required && this.isBlank
+    }
+    const flags = this.#validationTextArea.validity
+    const message = this.#validationTextArea.validationMessage
+
+    this.#validity.set(this, { flags, message })
+  }
+
+  #calculateValidity() {
+    const validity = {}
+    const messages = []
+
+    for (const { flags, message } of this.#validity.values()) {
+      // internal TextArea's ValidityState can contain `valid: true`
+      if (flags.valid === true) continue
+
+      let hasError = false
+      for (const flag in flags) {
+        if (flags[flag]) {
+          validity[flag] = true
+          hasError = true
+        }
+      }
+      if (hasError) messages.push(message)
+    }
+
+    return { validity, message: messages.join("\n") }
   }
 
   #clearCachedValues() {
     this.cachedValue = null
     this.cachedStringValue = null
-  }
-
-  #addUnregisterHandler(handler) {
-    this.unregisterHandlers = this.unregisterHandlers || []
-    this.unregisterHandlers.push(handler)
-  }
-
-  #unregisterHandlers() {
-    this.unregisterHandlers?.forEach((handler) => {
-      handler()
-    })
-    this.unregisterHandlers = null
   }
 
   #registerComponents() {
@@ -423,21 +685,54 @@ export class LexicalEditorElement extends HTMLElement {
         registerRichText(this.editor),
         registerList(this.editor)
       )
-      this.#registerTableComponents()
-      this.#registerCodeHiglightingComponents()
+      this.#registerNodeControls()
+      if (this.supportsTables) this.#registerTableComponents()
+      if (this.supportsCodeBlocks) this.#registerCodeLanguagePicker()
+      if (this.supportsAttachments) {
+        this.#registerAttachmentToolbar()
+      }
+      if (!this.supportsCodeBlocks) registered.push(this.#registerCodeBlockStripper())
+      if (!this.supportsInlineCode) registered.push(this.#registerInlineCodeStripper())
       if (this.supportsMarkdown) {
-          registered.push(
-            registerMarkdownShortcuts(this.editor, TRANSFORMERS),
-            registerMarkdownLeadingTagHandler(this.editor, TRANSFORMERS)
+        const transformers = this.#markdownTransformers()
+        registered.push(
+          registerMarkdownShortcuts(this.editor, transformers),
+          registerMarkdownLeadingTagHandler(this.editor, transformers)
         )
       }
     } else {
       registered.push(registerPlainText(this.editor))
     }
-    this.historyState = createEmptyHistoryState()
-    registered.push(registerHistory(this.editor, this.historyState, 20))
 
-    this.#addUnregisterHandler(mergeRegister(...registered))
+    this.#listeners.track(...registered)
+  }
+
+  #markdownTransformers() {
+    const excluded = new Set()
+    if (!this.supportsCodeBlocks) excluded.add(CODE)
+    if (!this.supportsInlineCode) excluded.add(INLINE_CODE)
+
+    return [ ...TRANSFORMERS, HORIZONTAL_DIVIDER ].filter(transformer => !excluded.has(transformer))
+  }
+
+  // Code nodes stay registered even when code blocks are disabled, because other
+  // extensions register transforms against them. Turn each one into paragraphs.
+  // Imported HTML is already filtered in $generateNodesFromDOM; this catches the
+  // rest, such as Lexical clipboard data.
+  #registerCodeBlockStripper() {
+    return this.editor.registerNodeTransform(CodeNode, $replaceCodeNodeWithParagraphs)
+  }
+
+  // Inline code is a text format rather than a node, so clear the format from
+  // every text node that gets it: pasted or typed content alike.
+  #registerInlineCodeStripper() {
+    return this.editor.registerNodeTransform(TextNode, $removeInlineCodeFormat)
+  }
+
+  #registerNodeControls() {
+    this.querySelectorAll(":scope > lexxy-attachment-toolbar[data-custom-controls]").forEach(toolbar => toolbar.remove())
+    this.nodeControls = new NodeControls(this, this.extensions.nodeControls)
+    this.#disposables.push(this.nodeControls)
   }
 
   #registerTableComponents() {
@@ -447,17 +742,25 @@ export class LexicalEditorElement extends HTMLElement {
     this.#disposables.push(tableTools)
   }
 
-  #registerCodeHiglightingComponents() {
-    registerCodeHighlighting(this.editor)
+  #registerCodeLanguagePicker() {
     let codeLanguagePicker = this.querySelector("lexxy-code-language-picker")
     codeLanguagePicker ??= createElement("lexxy-code-language-picker")
     this.append(codeLanguagePicker)
     this.#disposables.push(codeLanguagePicker)
   }
 
+  #registerAttachmentToolbar() {
+    let attachmentToolbar = this.querySelector(":scope > lexxy-attachment-toolbar:not([data-custom-controls])")
+    attachmentToolbar ??= createElement("lexxy-attachment-toolbar")
+    this.append(attachmentToolbar)
+    this.#disposables.push(attachmentToolbar)
+    this.captionEditor = new CaptionEditor(this)
+    this.#disposables.push(this.captionEditor)
+  }
+
   #handleEnter() {
     // We can't prevent these externally using regular keydown because Lexical handles it first.
-    this.#addUnregisterHandler(this.editor.registerCommand(
+    this.#listeners.track(this.editor.registerCommand(
       KEY_ENTER_COMMAND,
       (event) => {
         // Prevent CTRL+ENTER
@@ -479,18 +782,15 @@ export class LexicalEditorElement extends HTMLElement {
   }
 
   #registerFocusEvents() {
-    this.addEventListener("focusin", this.#handleFocusIn)
-    this.addEventListener("focusout", this.#handleFocusOut)
-
-    this.#addUnregisterHandler(() => {
-      this.removeEventListener("focusin", this.#handleFocusIn)
-      this.removeEventListener("focusout", this.#handleFocusOut)
-    })
+    this.#listeners.track(
+      registerEventListener(this, "focusin", this.#handleFocusIn),
+      registerEventListener(this, "focusout", this.#handleFocusOut)
+    )
   }
 
   #handleFocusIn(event) {
     if (this.#elementInEditorOrToolbar(event.target) && !this.currentlyFocused) {
-      this.#dispatchAttributesChange()
+      this.dispatchAttributesChange()
       dispatch(this, "lexxy:focus")
       this.currentlyFocused = true
     }
@@ -513,6 +813,13 @@ export class LexicalEditorElement extends HTMLElement {
     }
   }
 
+  #handleRequestedFocus() {
+    if (this.#focusRequested) {
+      this.#focusRequested = false
+      this.focus()
+    }
+  }
+
   #handleAutofocus() {
     if (!document.querySelector(":focus")) {
       if (this.hasAttribute("autofocus") && document.querySelector("[autofocus]") === this) {
@@ -521,11 +828,17 @@ export class LexicalEditorElement extends HTMLElement {
     }
   }
 
+  #registerHistoryEvents() {
+    this.#listeners.track(
+      this.editor.registerCommand(CAN_UNDO_COMMAND, (enabled) => { this.#historyState.undo = enabled }, COMMAND_PRIORITY_NORMAL),
+      this.editor.registerCommand(CAN_REDO_COMMAND, (enabled) => { this.#historyState.redo = enabled }, COMMAND_PRIORITY_NORMAL)
+    )
+  }
 
   #attachDebugHooks() {
     if (!LexicalEditorElement.debug) return
 
-    this.#addUnregisterHandler(this.editor.registerUpdateListener(({ editorState }) => {
+    this.#listeners.track(this.editor.registerUpdateListener(({ editorState }) => {
       editorState.read(() => {
         console.debug("HTML: ", this.value, "String:", this.toString())
         console.debug("empty", this.isEmpty, "blank", this.isBlank)
@@ -535,6 +848,9 @@ export class LexicalEditorElement extends HTMLElement {
 
   #attachToolbar() {
     if (this.#hasToolbar) {
+      // When Turbo renders a page, or HTML is inserted, the browser upgrades the new elements in document order, so
+      // a toolbar nested in the editor or placed after it isn't upgraded yet when the editor connects
+      customElements.upgrade(this.toolbarElement)
       this.toolbarElement.setEditor(this)
       if (typeof this.toolbarElement.dispose === "function") {
         this.#disposables.push(this.toolbarElement)
@@ -561,6 +877,9 @@ export class LexicalEditorElement extends HTMLElement {
     const toolbar = createElement("lexxy-toolbar")
     toolbar.innerHTML = LexicalToolbar.defaultTemplate
     toolbar.setAttribute("data-attachments", this.supportsAttachments) // Drives toolbar CSS styles
+    toolbar.setAttribute("data-tables", this.supportsTables)
+    toolbar.setAttribute("data-code-blocks", this.supportsCodeBlocks)
+    toolbar.setAttribute("data-inline-code", this.supportsInlineCode)
     toolbar.configure(this.config.get("toolbar"))
     this.prepend(toolbar)
     return toolbar
@@ -570,57 +889,14 @@ export class LexicalEditorElement extends HTMLElement {
     this.classList.toggle("lexxy-editor--empty", this.isEmpty)
   }
 
-  #setValidity() {
-    if (this.#validationTextArea.validity.valid) {
-      this.internals.setValidity({})
-    } else {
-      this.internals.setValidity(this.#validationTextArea.validity, this.#validationTextArea.validationMessage, this.editorContentElement)
-    }
-  }
-
-  #dispatchAttributesChange() {
-    let attributes = null
-    let linkHref = null
-    let highlight = null
-    let headingTag = null
-
-    this.editor.getEditorState().read(() => {
-      const selection = $getSelection()
-      if (!$isRangeSelection(selection)) return
-
-      const format = this.selection.getFormat()
-      if (Object.keys(format).length === 0) return
-
-      const anchorNode = selection.anchor.getNode()
-      const linkNode = $getNearestNodeOfType(anchorNode, LinkNode)
-
-      attributes = {
-        bold: { active: format.isBold, enabled: true },
-        italic: { active: format.isItalic, enabled: true },
-        strikethrough: { active: format.isStrikethrough, enabled: true },
-        code: { active: format.isInCode, enabled: true },
-        highlight: { active: format.isHighlight, enabled: true },
-        link: { active: format.isInLink, enabled: true },
-        quote: { active: format.isInQuote, enabled: true },
-        heading: { active: format.isInHeading, enabled: true },
-        "unordered-list": { active: format.isInList && format.listType === "bullet", enabled: true },
-        "ordered-list": { active: format.isInList && format.listType === "number", enabled: true },
-        undo: { active: false, enabled: this.historyState?.undoStack.length > 0 },
-        redo: { active: false, enabled: this.historyState?.redoStack.length > 0 }
-      }
-
-      linkHref = linkNode ? linkNode.getURL() : null
-      highlight = format.isHighlight ? getHighlightStyles(selection) : null
-      headingTag = format.headingTag ?? null
-    })
-
-    if (attributes) {
-      this.adapter.dispatchAttributesChange(attributes, linkHref, highlight, headingTag)
-    }
+  #configureSanitizer(editor) {
+    this.sanitizer = EditorSanitizer.register(editor, this.extensions.allowedElements, this.extensions.allowedStyles)
   }
 
   #dispatchEditorInitialized() {
     if (!this.adapter) return
+
+    this.#editorInitializedDispatched = true
 
     this.adapter.dispatchEditorInitialized({
       highlightColors: this.#resolvedHighlightColors,
@@ -628,22 +904,17 @@ export class LexicalEditorElement extends HTMLElement {
     })
   }
 
-  #scheduleEditorInitializedDispatch() {
-    this.#cancelEditorInitializedDispatch()
-    this.#editorInitializedRafId = requestAnimationFrame(() => {
-      this.#editorInitializedRafId = null
-      if (!this.isConnected || !this.adapter) return
+  #dispatchInitialize() {
+    if (this.isConnected && this.adapter) {
+      if (!this.#initializeEventDispatched) {
+        this.#initializeEventDispatched = true
+        dispatch(this, "lexxy:initialize")
+      }
 
-      dispatch(this, "lexxy:initialize")
-      this.#dispatchEditorInitialized()
-    })
-  }
-
-  #cancelEditorInitializedDispatch() {
-    if (this.#editorInitializedRafId == null) return
-
-    cancelAnimationFrame(this.#editorInitializedRafId)
-    this.#editorInitializedRafId = null
+      if (!this.#editorInitializedDispatched) {
+        this.#dispatchEditorInitialized()
+      }
+    }
   }
 
   get #resolvedHighlightColors() {
@@ -658,33 +929,49 @@ export class LexicalEditorElement extends HTMLElement {
   get #supportedHeadingFormats() {
     if (!this.supportsRichText) return []
 
+    const headings = this.config.get("headings")
     return [
       { label: "Normal", command: "setFormatParagraph", tag: null },
-      { label: "Large heading", command: "setFormatHeadingLarge", tag: "h2" },
-      { label: "Medium heading", command: "setFormatHeadingMedium", tag: "h3" },
-      { label: "Small heading", command: "setFormatHeadingSmall", tag: "h4" },
+      ...headings.map((tag, index) => ({
+        label: HeadingDropdown.labelFor(tag, index),
+        command: HeadingDropdown.commandFor(index),
+        tag
+      }))
     ]
   }
 
-  #resolveColors(property, cssValues) {
-    const resolver = document.createElement("span")
-    resolver.style.display = "none"
-    this.appendChild(resolver)
+  // Builds one resolver element per CSS value inside a hidden container, attaches
+  // the container in a single DOM write, then reads all computed values in one pass
+  // — triggering at most one forced reflow. The previous implementation interleaved
+  // setProperty/getComputedStyle/removeProperty on the same element, forcing a style
+  // recalc on every iteration during editor initialization.
+  #resolveColors(property, buttons) {
+    const container = document.createElement("span")
+    container.style.display = "none"
 
-    const resolved = cssValues.map(cssValue => {
-      resolver.style.setProperty(property, cssValue)
-      const value = window.getComputedStyle(resolver).getPropertyValue(property)
-      resolver.style.removeProperty(property)
-      return { name: cssValue, value }
+    const resolvers = normalizeColorButtons(buttons).map(({ value, label }) => {
+      const element = document.createElement("span")
+      element.style.setProperty(property, value)
+      container.appendChild(element)
+      return { element, name: value, label }
     })
 
-    resolver.remove()
+    styleResolverRoot().appendChild(container)
+
+    const resolved = resolvers.map(({ element, name, label }) => ({
+      name,
+      label,
+      value: window.getComputedStyle(element).getPropertyValue(property)
+    }))
+
+    container.remove()
     return resolved
   }
 
   #reset() {
-    this.#cancelEditorInitializedDispatch()
     this.#dispose()
+    this.#validity.clear()
+    this.#uploadRequests?.clear()
     this.editorContentElement?.remove()
     this.editorContentElement = null
 
@@ -694,12 +981,18 @@ export class LexicalEditorElement extends HTMLElement {
   }
 
   #dispose() {
-    this.#unregisterHandlers()
-    this.adapter = null
-    document.removeEventListener("turbo:before-cache", this.#handleTurboBeforeCache)
-
     while (this.#disposables.length) {
       this.#disposables.pop().dispose()
+    }
+  }
+
+  // A value assigned before the element was upgraded is a plain property that
+  // hides the accessor. Move it to the accessor so it loads on connect.
+  #upgradeValueProperty() {
+    if (Object.hasOwn(this, "value")) {
+      const value = this.value
+      delete this.value
+      this.value = value
     }
   }
 
@@ -737,4 +1030,49 @@ function $getReadableTextContent(node) {
   }
 
   return node.getTextContent()
+}
+
+// Lexical's HTML export (as of 0.52) writes two things Lexxy doesn't store as
+// they are: a marked terminator <br> after a block's trailing line break,
+// mirroring the one the reconciler adds to the live DOM, and block indentation as
+// data-lexical-indent, which Lexxy's content styles don't render.
+//
+// The terminator stays, as a plain <br>, the way Trix stores it. A <br> that ends
+// a block renders nothing and is dropped on import, so without it a Shift+Enter
+// at the end of a line would vanish from the rendered content, and each save and
+// reload would drop one more trailing line break. The indentation is removed.
+//
+// Both are changed on the exported elements rather than in the HTML string,
+// where text that reads the same would change too.
+function $generateHtmlWithoutExportArtifacts(editor) {
+  const container = $generateDOMFromNodes(document.createElement("div"), null, editor)
+
+  for (const element of container.querySelectorAll("[data-lexical-indent]")) {
+    element.removeAttribute("data-lexical-indent")
+  }
+
+  for (const lineBreak of container.querySelectorAll("br[data-lexical-managed-linebreak]")) {
+    lineBreak.removeAttribute("data-lexical-managed-linebreak")
+  }
+
+  return container.innerHTML
+}
+
+// An empty editor still holds one paragraph, so there is somewhere to type and
+// the toolbar has a block to act on. That paragraph isn't content: like Trix, an
+// empty editor's value is "", so a form submits nothing rather than <p><br></p>.
+function withoutEmptyParagraph(html) {
+  return html === "<p><br></p>" ? "" : html
+}
+
+// Inserting the value leaves the caret at its end without the format of the text there. Since
+// Lexical 0.53 a click that leaves the caret in place keeps that format, so a click past the end of
+// a value that ends in bold text would show bold off and type plain text.
+function $adoptFormatOfCaret() {
+  const selection = $getSelection()
+  if (!$isRangeSelection(selection) || !selection.isCollapsed() || selection.anchor.type !== "text") return
+
+  const node = selection.anchor.getNode()
+  if (selection.format !== node.getFormat()) selection.setFormat(node.getFormat())
+  if (selection.style !== node.getStyle()) selection.setStyle(node.getStyle())
 }

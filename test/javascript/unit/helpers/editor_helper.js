@@ -1,4 +1,7 @@
-import { $getRoot } from "lexical"
+// The languages the package bundles, loaded as its entry point loads them. Since Lexical 0.53 a code
+// block in a language Prism hasn't loaded is left as plain text, without its links or highlights.
+import "../../../../src/config/prism"
+import { $getRoot, $isTextNode } from "lexical"
 import { defineElements } from "../../../../src/elements/index"
 import { NativeAdapter } from "../../../../src/editor/adapters/native_adapter"
 
@@ -8,6 +11,7 @@ function ensureElementsRegistered() {
   if (elementsRegistered) return
   elementsRegistered = true
   stubElementInternals()
+  stubResizeObserver()
   defineElements()
 }
 
@@ -25,6 +29,15 @@ function stubElementInternals() {
   }
 }
 
+// jsdom doesn't implement ResizeObserver
+function stubResizeObserver() {
+  globalThis.ResizeObserver ??= class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+}
+
 export async function createTestEditor(options = {}) {
   ensureElementsRegistered()
 
@@ -33,6 +46,12 @@ export async function createTestEditor(options = {}) {
 
   if (options.value) {
     element.setAttribute("value", options.value)
+  }
+
+  if (options.attributes) {
+    for (const [ name, value ] of Object.entries(options.attributes)) {
+      element.setAttribute(name, value)
+    }
   }
 
   document.body.appendChild(element)
@@ -57,6 +76,17 @@ export async function destroyTestEditor(element) {
   await tick()
 }
 
+// Detaches and re-attaches the element, as a restored native composer does.
+export async function recreateEditor(element) {
+  const placeholder = document.createComment("recreating editor")
+  element.replaceWith(placeholder)
+  await tick()
+  placeholder.replaceWith(element)
+  await tick()
+  await tick()
+  return element
+}
+
 export async function setContent(editorElement, html) {
   editorElement.value = html
   await tick()
@@ -78,6 +108,13 @@ export function selectEnd(editorElement) {
   editorElement.editor.update(() => {
     $getRoot().selectEnd()
   })
+}
+
+export function selectFirstText(editorElement, offset = 0) {
+  editorElement.editor.update(() => {
+    const text = $getRoot().getFirstDescendant()
+    if ($isTextNode(text)) text.select(offset, offset)
+  }, { discrete: true })
 }
 
 export function captureEvent(element, eventName, fn) {

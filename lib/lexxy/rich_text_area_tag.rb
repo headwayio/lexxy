@@ -11,6 +11,7 @@ module Lexxy
       options[:value] ||= value
       options[:class] ||= "lexxy-content"
       options[:data] ||= {}
+      options[:data][:action_text_supports_alt] = Lexxy.supports_alternative_text?
       options[:data][:direct_upload_url] ||= main_app.rails_direct_uploads_url
       options[:data][:blob_url_template] ||= main_app.rails_service_blob_url(":signed_id", ":filename")
 
@@ -24,13 +25,15 @@ module Lexxy
       # Temporary: we need to *adaptarize* action text
       def render_custom_attachments_in(value)
         if value.respond_to?(:body)
-          if html = value.body_before_type_cast.presence
+          if html = value.body&.to_html.presence
             self.prefix_partial_path_with_controller_namespace = false if respond_to?(:prefix_partial_path_with_controller_namespace=)
             ActionText::Fragment.wrap(html).replace(ActionText::Attachment.tag_name) do |node|
               if node["url"].blank?
                 attachment = ActionText::Attachment.from_node(node)
                 node["content"] = render_action_text_attachment(attachment).to_json
+                node["content-type"] ||= attachment.content_type
               end
+
               node
             end
           end

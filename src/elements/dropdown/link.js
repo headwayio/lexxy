@@ -1,32 +1,51 @@
-import { $getSelection, $isRangeSelection } from "lexical"
-import { $isLinkNode } from "@lexical/link"
 import { ToolbarDropdown } from "../toolbar_dropdown"
+import { registerEventListener } from "../../helpers/listener_helper"
 
 export class LinkDropdown extends ToolbarDropdown {
-  connectedCallback() {
-    super.connectedCallback()
-    this.input = this.querySelector("input")
+  editorReady() {
+    this.input = this.panel.querySelector("input")
 
-    this.container.addEventListener("toggle", this.#handleToggle)
-    this.addEventListener("submit", this.#handleSubmit)
-    this.querySelector("[value='unlink']").addEventListener("click", this.#handleUnlink)
+    this.track(
+      registerEventListener(this.input, "keydown", this.#handleEnter),
+      registerEventListener(this.linkButton, "click", this.#handleLink),
+      registerEventListener(this.unlinkButton, "click", this.#handleUnlink)
+    )
   }
 
-  disconnectedCallback() {
-    this.container?.removeEventListener("toggle", this.#handleToggle)
-    this.removeEventListener("submit", this.#handleSubmit)
-    this.querySelector("[value='unlink']")?.removeEventListener("click", this.#handleUnlink)
-    super.disconnectedCallback()
-  }
-
-  #handleToggle = ({ newState }) => {
+  onOpen() {
     this.input.value = this.#selectedLinkUrl
-    this.input.required = newState === "open"
+    this.input.required = true
   }
 
-  #handleSubmit = (event) => {
-    const command = event.submitter?.value
-    this.editor.dispatchCommand(command, this.input.value)
+  onClose() {
+    this.input.required = false
+  }
+
+  get linkButton() {
+    return this.panel.querySelector("[value='link']")
+  }
+
+  get unlinkButton() {
+    return this.panel.querySelector("[value='unlink']")
+  }
+
+  #handleEnter = (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault()
+      event.stopPropagation()
+      this.#handleLink(event)
+    }
+  }
+
+  #handleLink = () => {
+    this.input.value = this.input.value.trim()
+
+    if (!this.input.checkValidity()) {
+      this.input.reportValidity()
+      return
+    }
+
+    this.editor.dispatchCommand("link", this.input.value)
     this.close()
   }
 
@@ -36,23 +55,7 @@ export class LinkDropdown extends ToolbarDropdown {
   }
 
   get #selectedLinkUrl() {
-    let url = ""
-
-    this.editor.getEditorState().read(() => {
-      const selection = $getSelection()
-      if (!$isRangeSelection(selection)) return
-
-      let node = selection.getNodes()[0]
-      while (node && node.getParent()) {
-        if ($isLinkNode(node)) {
-          url = node.getURL()
-          break
-        }
-        node = node.getParent()
-      }
-    })
-
-    return url
+    return this.editor.getEditorState().read(() => this.editorElement.selection.linkUrl ?? "")
   }
 }
 
