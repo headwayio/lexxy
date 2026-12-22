@@ -1697,6 +1697,12 @@ lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__con
   color: var(--lexxy-color-ink);
 }
 
+:where(.lexxy-prompt-menu__filter) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 :where(.lexxy-prompt-menu__footer-key) {
   background: var(--lexxy-color-ink-lightest, #e5e7eb);
   border-radius: 3px;

@@ -29,6 +29,9 @@ Multiline rich text editors enable block editing and slash commands by default.
 
 - Type `/` to insert or convert a block. Select text first to format that range
   or make it a link. An existing `<lexxy-prompt trigger="/">` takes precedence.
+- At a caret, Ctrl+/ or Cmd+/ opens the same slash commands without inserting a
+  slash or search text. With text selected, the shortcut opens formatting.
+  Press the shortcut again to close the menu.
 - Press Escape to select a block, then use the arrow keys to navigate. Use
   Shift with the arrows to extend the selection. Cmd+/ or Ctrl+/ opens block
   actions. Drag the gutter handle to move a block.

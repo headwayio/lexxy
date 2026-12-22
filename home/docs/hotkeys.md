@@ -24,6 +24,8 @@ If you opened the menu from the toolbar with the keyboard, `Escape` returns focu
 
 ### Inline menus
 
+At a text cursor, press `Ctrl+/` to open the same commands as typing `/`. Type to filter and press `Enter` to choose a command. Your search stays out of the document. Press `Ctrl+/` again to close any of these menus.
+
 Select text and press `Ctrl+/`. Use `Up` and `Down` to move through the choices, or `Home` and `End` to jump to the first or last item. On Color, press `Right` or `Enter` to see text and background colors. Press `Enter` or `Space` to apply the highlighted choice. Press `Left` or `Escape` to leave the submenu. At the top level, `Escape` returns to the selection without changing it.
 
 ### Formatting and history
@@ -36,7 +38,7 @@ These shortcuts work while editing text:
 | `Ctrl+I` | Toggle italic. |
 | `Ctrl+U` | Toggle underline. |
 | `Ctrl+K` | Open the link dialog. |
-| `Ctrl+/` | Open the formatting menu beside the selected text. In block selection mode, open block actions. |
+| `Ctrl+/` | Toggle slash commands at the cursor, formatting for selected text, or actions for selected blocks. |
 | `Ctrl+Alt+H` | Open the inline color menu directly. |
 | `Ctrl+Shift+H` | Apply the last color again with block editing enabled. |
 | `Ctrl+Z` | Undo. |

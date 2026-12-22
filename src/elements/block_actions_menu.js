@@ -1,4 +1,5 @@
 import { IS_APPLE } from "@lexical/utils"
+import { isMenuShortcut } from "../helpers/accessibility_helper"
 import ToolbarIcons from "./toolbar_icons"
 import { VIEWPORT_PADDING } from "../editor/block_helpers"
 import { createElement, generateDomId } from "../helpers/html_helper"
@@ -797,6 +798,13 @@ export class BlockActionsMenu extends HTMLElement {
   }
 
   #handleKeydown = (event) => {
+    if (isMenuShortcut(event)) {
+      event.preventDefault()
+      event.stopPropagation()
+      if (!event.repeat) this.close()
+      return
+    }
+
     switch (event.key) {
       case "ArrowDown":
         event.preventDefault()

@@ -1,6 +1,6 @@
 import { nextFrame } from "../helpers/timing_helper"
 import { ListenerBin, registerEventListener } from "../helpers/listener_helper"
-import { focusWithoutNeedlessScroll, handleRollingTabIndex, isKeyboardActivation, trapFocusAtTabBoundary } from "../helpers/accessibility_helper"
+import { focusWithoutNeedlessScroll, handleRollingTabIndex, isKeyboardActivation, isMenuShortcut, trapFocusAtTabBoundary } from "../helpers/accessibility_helper"
 
 export class ToolbarDropdown extends HTMLElement {
   #listeners = new ListenerBin()
@@ -108,7 +108,7 @@ export class ToolbarDropdown extends HTMLElement {
   }
 
   #handleKeyDown = (event) => {
-    if (event.key === "Escape" && this.isOpen) {
+    if (this.isOpen && (event.key === "Escape" || isMenuShortcut(event))) {
       event.preventDefault()
       event.stopPropagation()
       this.close({ focusEditor: !this.#shouldReturnFocusToTrigger })

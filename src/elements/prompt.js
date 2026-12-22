@@ -1,4 +1,5 @@
 import Lexxy from "../config/lexxy"
+import { isMenuShortcut } from "../helpers/accessibility_helper"
 import { createElement, generateDomId, parseHtml } from "../helpers/html_helper"
 import { getNonce } from "../helpers/csp_helper"
 import { $createParagraphNode, $createRangeSelection, $createTextNode, $getNodeByKey, $getSelection, $isElementNode, $isRangeSelection, $isTextNode, $setSelection, COMMAND_PRIORITY_CRITICAL, INPUT_COMMAND, KEY_ARROW_DOWN_COMMAND, KEY_ARROW_UP_COMMAND, KEY_DOWN_COMMAND, KEY_ENTER_COMMAND, KEY_SPACE_COMMAND, KEY_TAB_COMMAND } from "lexical"
@@ -22,6 +23,7 @@ export class LexicalPromptElement extends HTMLElement {
   #globalListeners = new ListenerBin()
   #popoverListeners = new ListenerBin()
   #shownFilter
+  #shortcutFilter = null
   #debouncedFilterOptions = debounce(() => this.#filterOptions(), FILTER_DEBOUNCE_INTERVAL)
   #selectionAtTrigger = null
   #triggerArmed = false
@@ -141,8 +143,6 @@ export class LexicalPromptElement extends HTMLElement {
               // trigger was deliberately typed over highlighted text, which
               // usually ends mid-sentence.
               if (this.#selectionAtTrigger || this.#onlyAtRegExp.test(textBeforeTrigger)) {
-                this.#triggerArmed = false
-                this.#popoverListeners.dispose()
                 this.#showPopover()
               }
             }
@@ -166,6 +166,7 @@ export class LexicalPromptElement extends HTMLElement {
 
     this.#globalListeners.track(
       this.#editor.registerCommand(KEY_DOWN_COMMAND, (event) => {
+        if (this.trigger === "/" && isMenuShortcut(event)) return this.#openFromShortcut(event)
         if (event.key !== this.trigger || event.metaKey || event.ctrlKey || event.altKey) return false
 
         this.#selectionAtTrigger = null
@@ -312,7 +313,29 @@ export class LexicalPromptElement extends HTMLElement {
     return this.#editorElement.selection
   }
 
+  // A shortcut has no trigger text to replace. Keep its search local to
+  // the menu so opening, filtering and cancelling never edit the document.
+  #openFromShortcut(event) {
+    if (event.defaultPrevented || this.#editorElement.hasOpenPrompt || this.#editorElement.hasBlockSelection) return false
+    const selection = $getSelection()
+    if (!$isRangeSelection(selection) || !selection.isCollapsed() || this.#selection.isInsideCodeBlock) return false
+
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.repeat) return true
+    if (this.#shortcutFilter !== null) {
+      this.#hidePopover()
+    } else {
+      this.#selectionAtTrigger = null
+      this.#shortcutFilter = ""
+      this.#showPopover()
+    }
+    return true
+  }
+
   async #showPopover() {
+    this.#triggerArmed = false
+    this.#popoverListeners.dispose()
     const showId = ++this.showPopoverId
     if (!this.popoverElement) {
       const listItems = await this.source.buildListItems()
@@ -327,13 +350,24 @@ export class LexicalPromptElement extends HTMLElement {
     this.popoverElement.classList.toggle("lexxy-prompt-menu--visible", true)
     this.#selectFirstOption()
 
-    this.#popoverListeners.track(
-      registerEventListener(this.#editorElement, "keydown", this.#handleKeydownOnPopover),
-      registerEventListener(this.#editorElement, "lexxy:change", this.#debouncedFilterOptions)
-    )
-
+    // Only a shortcut search needs to intercept Backspace before Lexical.
+    const fromShortcut = this.#shortcutFilter !== null
+    this.#popoverListeners.track(registerEventListener(this.#editorElement, "keydown", this.#handleKeydownOnPopover, fromShortcut))
     this.#registerKeyListeners()
-    this.#addCursorPositionListener()
+    if (!fromShortcut) {
+      this.#popoverListeners.track(registerEventListener(this.#editorElement, "lexxy:change", this.#debouncedFilterOptions))
+      this.#addCursorPositionListener()
+    } else {
+      this.#popoverListeners.track(
+        registerEventListener(this.#editorContentElement, "beforeinput", this.#filterShortcutInput, true),
+        registerEventListener(this.#editorContentElement, "pointerdown", () => this.#hidePopover()),
+        registerEventListener(this.#editorContentElement, "blur", () => this.#hidePopover()),
+        registerEventListener(this.popoverElement, "mousedown", event => event.preventDefault()),
+        this.#editor.registerUpdateListener(() => {
+          if (this.#editorElement.hasBlockSelection) this.#hidePopover()
+        })
+      )
+    }
   }
 
   #registerKeyListeners() {
@@ -576,9 +610,10 @@ export class LexicalPromptElement extends HTMLElement {
   }
 
   async #hidePopover() {
+    this.#shortcutFilter = null
     this.showPopoverId++
     this.#selectionAtTrigger = null
-    this.#clearSelection()
+    if (this.popoverElement) this.#clearSelection()
     this.popoverElement?.classList.toggle("lexxy-prompt-menu--visible", false)
     this.#triggerArmed = false
     this.#popoverListeners.dispose()
@@ -604,11 +639,16 @@ export class LexicalPromptElement extends HTMLElement {
   }
 
   #removePopover() {
+    this.#shortcutFilter = null
     this.showPopoverId++
     this.#triggerArmed = false
     this.#popoverListeners.dispose()
     this.popoverElement?.remove()
     this.popoverElement = null
+  }
+
+  get #hasTrigger() {
+    return this.#shortcutFilter !== null || this.#editorContents.containsTextBackUntil(this.trigger)
   }
 
   #filterOptions = async () => {
@@ -620,18 +660,20 @@ export class LexicalPromptElement extends HTMLElement {
     if (!this.popoverElement) return
 
     const showId = this.showPopoverId
-    if (this.#editorContents.containsTextBackUntil(this.trigger)) {
+    if (this.#hasTrigger) {
       await this.#showFilteredOptions()
       if (this.showPopoverId !== showId) return
 
       // Re-check after async operation — the trigger may have been consumed
       // (e.g. markdown heading shortcut converted "# " to h1 during the fetch)
-      if (!this.#editorContents.containsTextBackUntil(this.trigger)) {
+      if (!this.#hasTrigger) {
         this.#hidePopover()
         return
       }
 
-      await nextFrame()
+      // A typed trigger can move the caret. A shortcut leaves it in place,
+      // so start listening for filter input before the next keystroke.
+      if (this.#shortcutFilter === null) await nextFrame()
       if (this.showPopoverId !== showId) return
       this.#positionPopover()
     } else {
@@ -641,10 +683,10 @@ export class LexicalPromptElement extends HTMLElement {
 
   async #showFilteredOptions() {
     const showId = this.showPopoverId
-    const filter = this.#editorContents.textBackUntil(this.trigger)
+    const filter = this.#shortcutFilter ?? this.#editorContents.textBackUntil(this.trigger)
     const filteredListItems = await this.source.buildListItems(filter)
     if (this.showPopoverId !== showId) return
-    if (!this.#editorContents.containsTextBackUntil(this.trigger)) return
+    if (!this.#hasTrigger) return
 
     this.popoverElement.innerHTML = ""
     this.#shownFilter = filter
@@ -671,6 +713,11 @@ export class LexicalPromptElement extends HTMLElement {
     const footer = createElement("li", { role: "presentation" })
     footer.classList.add("lexxy-prompt-menu__footer")
     footer.innerHTML = "<span>Close menu</span><span class=\"lexxy-prompt-menu__footer-key\">esc</span>"
+    if (this.#shortcutFilter) {
+      const label = footer.firstElementChild
+      label.textContent = "/" + this.#shortcutFilter
+      label.classList.add("lexxy-prompt-menu__filter")
+    }
     return footer
   }
 
@@ -679,17 +726,42 @@ export class LexicalPromptElement extends HTMLElement {
     const el = createElement("li", { textContent: this.#emptyResultsMessage })
     el.classList.add("lexxy-prompt-menu__item--empty")
     this.popoverElement.append(el)
+    if (this.#shortcutFilter) this.popoverElement.append(this.#buildFooter())
   }
 
   get #emptyResultsMessage() {
     return this.getAttribute("empty-results") || NOTHING_FOUND_DEFAULT_MESSAGE
   }
 
+  #filterShortcutInput = (event) => {
+    if (event.inputType !== "insertText" || !event.data || !event.cancelable) {
+      this.#hidePopover()
+      return
+    }
+
+    event.preventDefault()
+    event.stopPropagation()
+    this.#shortcutFilter += event.data
+    this.#filterOptions()
+  }
+
   #handleKeydownOnPopover = (event) => {
-    if (event.key === "Escape") {
+    if (event.key === "Escape" || isMenuShortcut(event)) {
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.repeat) return
       this.#hidePopover()
       this.#editorElement.focus()
-      event.stopPropagation()
+    } else if (this.#shortcutFilter !== null) {
+      if (event.key === "Backspace") {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!this.#shortcutFilter) return this.#hidePopover()
+        this.#shortcutFilter = this.#shortcutFilter.slice(0, -1)
+        this.#filterOptions()
+      } else if ([ "ArrowLeft", "ArrowRight", "Home", "End", "Delete" ].includes(event.key)) {
+        this.#hidePopover()
+      }
     } else if (this.#isCompletingPunctuation(event)) {
       this.#completeWithPunctuation(event)
     }
@@ -765,9 +837,10 @@ export class LexicalPromptElement extends HTMLElement {
   }
 
   #optionWasSelected(followedBy = "") {
+    const fromShortcut = this.#shortcutFilter !== null
     this.#replaceTriggerWithSelectedItem(followedBy)
     this.#hidePopover()
-    this.#editorElement.focus()
+    if (!fromShortcut) this.#editorElement.focus()
   }
 
   #replaceTriggerWithSelectedItem(followedBy) {
@@ -775,7 +848,7 @@ export class LexicalPromptElement extends HTMLElement {
 
     if (!promptItem) { return }
 
-    const stringToReplace = `${this.trigger}${this.#editorContents.textBackUntil(this.trigger)}`
+    const stringToReplace = this.#shortcutFilter !== null ? null : `${this.trigger}${this.#editorContents.textBackUntil(this.trigger)}`
 
     if (this.hasAttribute("dispatch-command")) {
       this.#dispatchCommandFromPromptItem(promptItem, stringToReplace)
@@ -805,16 +878,18 @@ export class LexicalPromptElement extends HTMLElement {
     const stashedSelection = this.#selectionAtTrigger
     this.#selectionAtTrigger = null
 
-    this.#editor.update(() => {
-      this.#editorContents.replaceTextBackUntil(stringToReplace, [ $createTextNode("") ])
-    })
+    if (stringToReplace) {
+      this.#editor.update(() => {
+        this.#editorContents.replaceTextBackUntil(stringToReplace, [ $createTextNode("") ])
+      })
+    }
 
     const editor = this.#editor
-    requestAnimationFrame(() => {
+    const dispatch = () => {
       if (!this.isConnected || editor !== this.#editorElement?.editor) return
 
       editor.update(() => {
-        this.#removeTrailingWhitespaceNode()
+        if (stringToReplace) this.#removeTrailingWhitespaceNode()
 
         // Text highlighted when the trigger was typed wins over the
         // whole-block fallback: the command applies to exactly that range.
@@ -851,7 +926,12 @@ export class LexicalPromptElement extends HTMLElement {
         }
         this.#editor.dispatchCommand(command, payload)
       })
-    })
+    }
+
+    // Only a typed trigger needs to wait for the deletion to reconcile.
+    // At a shortcut caret the very next keystroke belongs in the new block.
+    if (stringToReplace) requestAnimationFrame(dispatch)
+    else dispatch()
   }
 
   #insertNewBlockBelow() {

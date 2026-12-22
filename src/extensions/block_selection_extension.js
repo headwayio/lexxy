@@ -40,6 +40,7 @@ import { $isStructuralWrapper, BLOCK_FOCUSED_CLASS, BLOCK_SELECTED_CLASS, BLOCK_
 import { extractHighlightFromCSS, mergeHighlightIntoCSS, removeHighlightFromCSS } from "../editor/block_selection/highlight_css"
 import { SelectionHistory } from "../editor/block_selection/selection_history"
 import { WrappedOriginTracker } from "../editor/block_selection/wrapped_origin"
+import { isMenuShortcut } from "../helpers/accessibility_helper"
 import { registerBulletMarkerColorSync } from "../editor/block_selection/bullet_color_sync"
 import { $generateNodesFromDOM } from "@lexical/html"
 import { parseHtml } from "../helpers/html_helper"
@@ -1089,10 +1090,10 @@ export class BlockSelectionExtension extends LexxyExtension {
         break
 
       case "/":
-        if (event.metaKey || event.ctrlKey) {
+        if (isMenuShortcut(event)) {
           event.preventDefault()
           event.stopPropagation()
-          this.#openBlockActionsMenu()
+          if (!event.repeat) this.#openBlockActionsMenu()
         }
         break
 
