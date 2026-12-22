@@ -1,5 +1,10 @@
 import { isActiveAndVisible } from "./html_helper"
 
+export function isMenuShortcut(event) {
+  return event.key === "/" && (event.ctrlKey || event.metaKey) &&
+    !event.altKey && !event.shiftKey && !event.isComposing && !event.getModifierState("AltGraph")
+}
+
 // Keyboard and programmatic clicks carry a synthetic pointer.
 export function isKeyboardActivation(event) {
   return event instanceof PointerEvent && event.pointerId === -1

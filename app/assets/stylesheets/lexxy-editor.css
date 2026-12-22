@@ -1151,6 +1151,7 @@
   z-index: var(--lexxy-z-popup);
 
   &[data-clipped-at-right] {
+    min-inline-size: 0;
     inset-inline-start: unset;
     inset-inline-end: 1ch;
     max-inline-size: calc(100% - 1ch);
@@ -1160,6 +1161,34 @@
     inset-block-start: unset;
     inset-block-end: var(--lexxy-prompt-offset-y);
   }
+}
+
+.lexxy-slash-menu {
+  border: 1px solid var(--lexxy-color-ink-lightest);
+  max-block-size: 40vh;
+  max-inline-size: min(300px, 100%);
+  min-inline-size: min(300px, 100%);
+  padding: 2px var(--lexxy-prompt-padding);
+  scroll-padding: 6px 0 32px;
+}
+
+.lexxy-slash-menu::before {
+  content: "";
+  position: sticky;
+  top: -2px;
+  display: block;
+  height: 24px;
+  margin-bottom: -24px;
+  background: linear-gradient(to bottom, var(--lexxy-color-canvas, #fff), transparent);
+  z-index: 1;
+  pointer-events: none;
+  border-radius: inherit;
+  opacity: 0;
+  transition: opacity 150ms;
+}
+
+.lexxy-prompt-menu--fade-top::before {
+  opacity: 1;
 }
 
 :where(.lexxy-prompt-menu--visible[data-anchored]) {
@@ -1179,7 +1208,17 @@
   }
 
   &[aria-selected] {
-    background-color: var(--lexxy-color-selected);
+    background-color: var(--lexxy-color-ink-lightest);
+  }
+
+  &[data-keyboard-focus] {
+    outline: 2px solid var(--lexxy-color-accent, #2563eb);
+    outline-offset: -2px;
+    background-color: var(--lexxy-color-ink-lightest);
+  }
+
+  .lexxy-prompt-menu--keyboard-active &:not([data-keyboard-focus]):hover {
+    background-color: transparent;
   }
 
   img {
@@ -1198,6 +1237,123 @@
 :where(.lexxy-prompt-menu__item--empty) {
   color: var(--lexxy-color-ink-medium);
   padding: var(--lexxy-prompt-padding);
+}
+
+/* Slash command items */
+
+:where(.lexxy-slash-command__icon) {
+  align-items: center;
+  color: var(--lexxy-color-ink-medium);
+  display: flex;
+  flex-shrink: 0;
+
+  svg {
+    block-size: 1.125em;
+    fill: currentColor;
+    inline-size: 1.125em;
+  }
+}
+
+:where(.lexxy-slash-command__label) {
+  white-space: nowrap;
+  flex: 1;
+}
+
+:where(.lexxy-slash-command__filter-suffix) {
+  color: var(--lexxy-color-text-subtle, #6b7280);
+}
+
+:where(.lexxy-slash-command__shortcut) {
+  color: var(--lexxy-color-text-subtle, #6b7280);
+  font-size: 12px;
+  font-family: var(--lexxy-font-mono, ui-monospace, monospace);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+:where(.lexxy-slash-command__color-swatch) {
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  border: 1px solid var(--lexxy-color-ink-lightest, #e5e7eb);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+/* Section headers in prompt menus */
+
+:where(.lexxy-prompt-menu__section-header) {
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  color: var(--lexxy-color-text-subtle, #6b7280);
+  padding: 8px var(--lexxy-prompt-padding) 2px;
+  letter-spacing: 0.05em;
+  pointer-events: none;
+  user-select: none;
+}
+
+:where(.lexxy-prompt-menu__section-header:first-child) {
+  padding-top: 2px;
+}
+
+/* Close menu footer */
+
+:where(.lexxy-prompt-menu__footer) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px var(--lexxy-prompt-padding);
+  margin-top: 6px;
+  color: var(--lexxy-color-text-subtle, #6b7280);
+  font-size: var(--lexxy-text-small);
+  border-top: 1px solid var(--lexxy-color-ink-lightest, #e5e7eb);
+  margin-top: 4px;
+  cursor: pointer;
+  position: sticky;
+  bottom: -2px;
+  background: var(--lexxy-color-canvas, #fff);
+  z-index: 1;
+}
+
+.lexxy-prompt-menu__footer::before {
+  content: "";
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  right: 0;
+  height: 34px;
+  background: linear-gradient(to top, var(--lexxy-color-canvas, #fff), transparent);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms;
+}
+
+.lexxy-prompt-menu--fade-bottom .lexxy-prompt-menu__footer::before {
+  opacity: 1;
+}
+
+
+:where(.lexxy-prompt-menu__footer:hover) {
+  color: var(--lexxy-color-ink);
+}
+
+:where(.lexxy-prompt-menu__filter) {
+  color: var(--lexxy-color-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:where(.lexxy-prompt-menu__footer-key) {
+  background: var(--lexxy-color-ink-lightest, #e5e7eb);
+  border-radius: 3px;
+  padding: 1px 5px;
+  font-size: 10px;
 }
 
 

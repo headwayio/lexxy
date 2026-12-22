@@ -38,6 +38,7 @@ const COMMANDS = [
   "underline",
   "link",
   "unlink",
+  "openLinkDialog",
   "toggleHighlight",
   "removeHighlight",
   "setFormatHeadingLarge",
@@ -259,6 +260,12 @@ export class CommandDispatcher {
 
   dispatchInsertHorizontalDivider() {
     $insertNodeToNearestRoot(new HorizontalDividerNode)
+  }
+
+  dispatchOpenLinkDialog() {
+    requestAnimationFrame(() => {
+      if (this.editorElement.isConnected) this.editorElement.toolbar?.querySelector("lexxy-link-dropdown")?.open()
+    })
   }
 
   dispatchSetFormatHeadingLarge() {

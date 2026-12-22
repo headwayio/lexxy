@@ -46,6 +46,7 @@ import { TablesExtension } from "../extensions/tables_extension"
 import { RewritableHistoryExtension } from "../extensions/rewritable_history_extension.js"
 import { AttachmentsExtension } from "../extensions/attachments_extension.js"
 import { FormatEscapeExtension } from "../extensions/format_escape_extension.js"
+import { SlashCommandsExtension } from "../extensions/slash_commands_extension"
 import { LinkOpenerExtension } from "../extensions/link_opener_extension.js"
 import { LinkMergingExtension } from "../extensions/link_merging_extension.js"
 import { PreventLexicalTripleClickExtension } from "../extensions/prevent_lexical_triple_click_extension.js"
@@ -235,6 +236,7 @@ export class LexicalEditorElement extends HTMLElement {
       RewritableHistoryExtension,
       AttachmentsExtension,
       FormatEscapeExtension,
+      SlashCommandsExtension,
       LinkOpenerExtension,
       LinkMergingExtension,
       PreventLexicalTripleClickExtension,
@@ -486,6 +488,7 @@ export class LexicalEditorElement extends HTMLElement {
     this.#registerFileAcceptFilter()
     this.#attachDebugHooks()
     this.#attachToolbar()
+    this.extensions.initializeEditors()
 
     this.#setInternalFormValue(this.value, { suppressEvent: true })
     this.#synchronizeWithChanges()
