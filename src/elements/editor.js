@@ -61,7 +61,7 @@ export class LexicalEditorElement extends HTMLElement {
   static debug = false
   static commands = [ "bold", "italic", "strikethrough" ]
 
-  static observedAttributes = [ "autocapitalize", "connected", "required" ]
+  static observedAttributes = [ "autocapitalize", "connected", "required", "block-handles" ]
 
   #initialValue = ""
   #hasLiveEditor = false
@@ -168,6 +168,15 @@ export class LexicalEditorElement extends HTMLElement {
   requiredChangedCallback() {
     this.#ariaAttributes.refreshRequired()
     if (this.isConnected) this.#requestValidityRefresh()
+  }
+
+  // attributeChangedCallback dispatches on `${name}ChangedCallback`, and this
+  // attribute is hyphenated, so the dispatch key is not a bare identifier.
+  "block-handlesChangedCallback"(oldValue, newValue) {
+    if (!this.isConnected) return
+
+    const show = newValue !== "false"
+    this.extensions?.get(BlockSelectionExtension)?.setShowHandles(show)
   }
 
   formResetCallback() {
