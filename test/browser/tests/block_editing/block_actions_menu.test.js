@@ -44,6 +44,31 @@ async function activateTurnInto(page, command) {
 }
 
 
+for (const [ platform, key, duplicate, remove, repeat ] of [
+  [ "Linux x86_64", "Control", "Ctrl+D", "Backspace", "Ctrl+Shift+H" ],
+  [ "MacIntel", "Meta", "⌘D", "⌫", "⌘⇧H" ],
+]) {
+  test(`block menu shows ${platform} keyboard shortcuts`, async ({ page, editor }) => {
+    await page.addInitScript(platform => {
+      Object.defineProperty(navigator, "platform", { value: platform })
+      localStorage.setItem("lexxy-last-color", JSON.stringify({ style: "color", value: "red", label: "Red" }))
+    }, platform)
+    await page.goto("/")
+    await page.waitForSelector("lexxy-editor[connected]")
+    await editor.setValue("<p>Hello world</p>")
+    await editor.select("Hello")
+    await page.keyboard.press("Escape")
+    await page.keyboard.press(`${key}+/`)
+
+    const menu = page.locator("lexxy-block-actions")
+    await expect(menu.locator("[data-action=duplicate] .lexxy-block-actions__shortcut")).toHaveText(duplicate)
+    await expect(menu.locator("[data-action=delete] .lexxy-block-actions__shortcut")).toHaveText(remove)
+    await page.keyboard.press("ArrowDown")
+    await page.keyboard.press("ArrowRight")
+    await expect(menu.locator("[data-panel=color] .lexxy-block-actions__shortcut")).toHaveText(repeat)
+  })
+}
+
 test.describe("Block actions menu (Cmd+/)", () => {
   test.beforeEach(async ({ page }) => {
     await page.goto("/")

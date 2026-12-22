@@ -1,3 +1,4 @@
+import { IS_APPLE } from "@lexical/utils"
 import ToolbarIcons from "./toolbar_icons"
 import { VIEWPORT_PADDING } from "../editor/block_helpers"
 import { createElement, generateDomId } from "../helpers/html_helper"
@@ -327,11 +328,11 @@ export class BlockActionsMenu extends HTMLElement {
         <div class="lexxy-block-actions__section">
           <button type="button" role="menuitem" data-action="duplicate" class="lexxy-block-actions__item">
             <span class="lexxy-block-actions__label">Duplicate</span>
-            <span class="lexxy-block-actions__shortcut">⌘D</span>
+            <span class="lexxy-block-actions__shortcut">${IS_APPLE ? "⌘D" : "Ctrl+D"}</span>
           </button>
           <button type="button" role="menuitem" data-action="delete" class="lexxy-block-actions__item">
             <span class="lexxy-block-actions__label">Delete</span>
-            <span class="lexxy-block-actions__shortcut">⌫</span>
+            <span class="lexxy-block-actions__shortcut">${IS_APPLE ? "⌫" : "Backspace"}</span>
           </button>
         </div>
       </div>
@@ -382,7 +383,7 @@ export class BlockActionsMenu extends HTMLElement {
         style: last.style,
         value: last.value,
         label: last.label,
-        shortcut: "⌘⇧H"
+        shortcut: IS_APPLE ? "⌘⇧H" : "Ctrl+Shift+H"
       }))
       panel.appendChild(createElement("div", { className: "lexxy-block-actions__divider" }))
     }
