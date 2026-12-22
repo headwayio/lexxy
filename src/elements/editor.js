@@ -1,3 +1,4 @@
+import { registerListMarkerShortcuts } from "../editor/markdown/list_marker_shortcut"
 import { $addUpdateTag, $createParagraphNode, $getRoot, $getSelection, $hasUpdateTag, $isElementNode, $isLineBreakNode, $isRangeSelection, $isTextNode, $onUpdate, CAN_REDO_COMMAND, CAN_UNDO_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_NORMAL, KEY_ENTER_COMMAND, PASTE_TAG, SKIP_DOM_SELECTION_TAG, TextNode } from "lexical"
 import { buildEditorFromExtensions } from "@lexical/extension"
 import { ListItemNode, ListNode, registerList } from "@lexical/list"
@@ -331,6 +332,14 @@ export class LexicalEditorElement extends HTMLElement {
 
   get supportsMultiLine() {
     return this.config.get("multiLine") && !this.isSingleLineMode
+  }
+
+  get supportsBlockEditing() {
+    if (!this.supportsRichText || !this.supportsMultiLine) return false
+
+    const attribute = this.getAttribute("block-editing")
+    if (attribute === null) return this.config.get("blockEditing") === true
+    return attribute !== "false"
   }
 
   get supportsRichText() {
@@ -695,6 +704,10 @@ export class LexicalEditorElement extends HTMLElement {
       if (!this.supportsInlineCode) registered.push(this.#registerInlineCodeStripper())
       if (this.supportsMarkdown) {
         const transformers = this.#markdownTransformers()
+        const mixedLists = this.getAttribute("mixed-lists")
+        if (mixedLists === null ? this.supportsBlockEditing : mixedLists !== "false") {
+          registered.push(registerListMarkerShortcuts(this.editor))
+        }
         registered.push(
           registerMarkdownShortcuts(this.editor, transformers),
           registerMarkdownLeadingTagHandler(this.editor, transformers)
