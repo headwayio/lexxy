@@ -72,6 +72,25 @@ test.describe("Attachments in block-select mode", () => {
     await page.waitForSelector("lexxy-toolbar[connected]")
   })
 
+  test("moves an attachment through an ordered list without losing its contents", async ({ editor, page }) => {
+    await mockActiveStorageUploads(page)
+    await uploadAndWait(editor, page)
+    const block = (await editor.value()).match(/<action-text-attachment[^>]*>[\s\S]*?<\/action-text-attachment>/)[0]
+    await editor.setValue(`<p>Before</p>${block}<ol><li>Step</li></ol><p>After</p>`)
+    await editor.select("Before")
+    await page.keyboard.press("Escape")
+    await page.keyboard.press("ArrowDown")
+    const down = () => page.keyboard.press(`${modifier}+Shift+ArrowDown`)
+    await down()
+    await expect.poll(() => editor.value()).toMatch(/<ol[^>]*><li[^>]*>[^]*?<action-text-attachment/)
+    await down()
+    await expect.poll(() => editor.value()).toMatch(/Step<ol[^>]*><li[^>]*>[^]*?<action-text-attachment/)
+    await down()
+    await down()
+    await expect.poll(() => editor.value()).toMatch(/Step<\/li><\/ol>[^]*?<action-text-attachment/)
+    await expect.poll(() => editor.value()).toContain('sgid="mock-sgid')
+  })
+
   test("Turn into Bullet on a focused attachment wraps it as a list item; sgid preserved", async ({ editor, page }) => {
     await mockActiveStorageUploads(page)
     const figure = await uploadAndWait(editor, page)

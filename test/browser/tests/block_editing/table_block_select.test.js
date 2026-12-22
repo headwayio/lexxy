@@ -28,6 +28,23 @@ test.describe("Tables as wrappable blocks", () => {
     await page.waitForSelector("lexxy-editor[connected]")
   })
 
+  test("moves a table through an ordered list without losing its contents", async ({ editor, page }) => {
+    const block = TABLE_HTML
+    await editor.setValue(`<p>Before</p>${block}<ol><li>Step</li></ol><p>After</p>`)
+    await editor.select("Before")
+    await page.keyboard.press("Escape")
+    await page.keyboard.press("ArrowDown")
+    const down = () => page.keyboard.press(`${modifier}+Shift+ArrowDown`)
+    await down()
+    await expect.poll(() => editor.value()).toMatch(/<ol[^>]*><li[^>]*>[^]*?<table/)
+    await down()
+    await expect.poll(() => editor.value()).toMatch(/Step<ol[^>]*><li[^>]*>[^]*?<table/)
+    await down()
+    await down()
+    await expect.poll(() => editor.value()).toMatch(/Step<\/li><\/ol>[^]*?<table/)
+    await expect.poll(() => editor.value()).toContain("<p>B</p>")
+  })
+
   test("multi-block Turn into Bullet wraps a table; cells are preserved", async ({ editor, page }) => {
     // Single-block focus on a table disables every Turn into option in the
     // menu (table restriction). The wrap path runs through the multi-block

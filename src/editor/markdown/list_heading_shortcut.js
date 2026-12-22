@@ -1,5 +1,6 @@
 import { $getNodeByKey, $getSelection, $isElementNode, $isParagraphNode, $isRangeSelection, $isTextNode } from "lexical"
 import { $isListItemNode, $isListNode } from "@lexical/list"
+import { $setItemMarker } from "../list_item_marker"
 import { $createHeadingNode, $createQuoteNode } from "@lexical/rich-text"
 
 // Mapping of leading patterns to block creators
@@ -40,6 +41,24 @@ export function registerListBlockShortcuts(editor) {
       if (parent && !$isListItemNode(parent) && !$isParagraphNode(parent)) return
 
       const textContent = anchorNode.getTextContent()
+
+      const marker = textContent.slice(0, anchorOffset)
+      const list = listItem.getParent()
+      if ($isListNode(list) && !anchorNode.getPreviousSibling() &&
+          (parent === listItem || listItem.getFirstChild() === parent) &&
+          ((list.getListType() === "bullet" && /^\d{1,9}\. $/.test(marker)) ||
+           (list.getListType() === "number" && /^[-*+] $/.test(marker)))) {
+        editor.update(() => {
+          const text = $getNodeByKey(anchorKey)
+          if (!$isTextNode(text) || !text.getTextContent().startsWith(marker)) return
+          const item = findParentListItem(text)
+          if (!item) return
+          const number = parseInt(marker, 10)
+          $setItemMarker(item, Number.isNaN(number) ? "bullet" : "number", number || 1)
+          text.spliceText(0, marker.length, "", true)
+        }, { tag: "history-push" })
+        return
+      }
 
       for (const { regex, create } of BLOCK_PATTERNS) {
         if (regex.test(textContent.slice(0, anchorOffset))) {

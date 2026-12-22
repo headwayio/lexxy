@@ -1,3 +1,4 @@
+import { $setItemMarker } from "../editor/list_item_marker"
 import LexxyExtension from "./lexxy_extension"
 import {
   $createParagraphNode,
@@ -1570,17 +1571,8 @@ export class BlockSelectionExtension extends LexxyExtension {
           const parentList = node.getParent()
 
           if (isListCommand && wrappedChild && $isListNode(parentList)) {
-            // Wrapped LI + list command. Swap the WHOLE parent list type
-            // when it differs; no-op when it already matches. Unwrap
-            // (peel out to root) is exposed as the top-level "Remove
-            // Bullet/Numbered" action and goes through #extractContentToRoot.
-            // Keeping a peel-out path here is unsafe under multi-selection:
-            // the first swap mutates the parent list to the new type, so
-            // subsequent items in the same list would see "same type" and
-            // peel out mid-iteration, emptying the list and triggering
-            // Lexical error #66 from a stale rootList.insertAfter.
             if (parentList.getListType() !== listType) {
-              parentList.setListType(listType)
+              $setItemMarker(node, listType)
             } else {
               // Already this kind of list, so swapping is meaningless and the
               // useful action is to unwrap: a wrapped heading becomes a plain
@@ -1596,17 +1588,7 @@ export class BlockSelectionExtension extends LexxyExtension {
             }
             newSelectedKeys.add(node.getKey())
           } else if (isListCommand) {
-            // Plain text list item + the OTHER list type: swap the WHOLE
-            // parent list's type. Lexxy's lists are homogeneous (every
-            // item shares the parent's marker style), so swapping one
-            // item alone would create a visual mismatch. Mixed-typed
-            // lists (per-LI data-list-item-type) can refine this later;
-            // for now follow the parent. Same-type clicks are blocked
-            // by the menu's disabled state, so this branch only fires
-            // for true cross-type swaps.
-            if ($isListNode(parentList) && parentList.getListType() !== listType) {
-              parentList.setListType(listType)
-            }
+            $setItemMarker(node, listType)
             newSelectedKeys.add(node.getKey())
           } else if (command === "setFormatParagraph") {
             // Turn into → Text on a list item ejects the item out of its
@@ -1652,7 +1634,7 @@ export class BlockSelectionExtension extends LexxyExtension {
             if ($isListItemNode(parent) && $isListNode(parent.getParent())) {
               const parentList = parent.getParent()
               if (parentList.getListType() !== listType) {
-                parentList.setListType(listType)
+                $setItemMarker(parent, listType)
                 replacedKeys.add(key)
               }
               newSelectedKeys.add(parent.getKey())
@@ -4955,7 +4937,7 @@ export class BlockSelectionExtension extends LexxyExtension {
   //   Non-list block: wrap in ListItemNode and nest under first/last item
   #moveTopLevelBlock(node, direction) {
     const isDown = direction === "down"
-    const sibling = isDown ? node.getNextSibling() : node.getPreviousSibling()
+    let sibling = isDown ? node.getNextSibling() : node.getPreviousSibling()
 
     if (!sibling) {
       // No adjacent sibling inside the current container. If the container
@@ -5046,7 +5028,7 @@ export class BlockSelectionExtension extends LexxyExtension {
         }
         return
       }
-      // target is a ListNode — fall through to list handling below
+      sibling = target
     }
 
     // When moving an empty paragraph adjacent to a decorator node (HR, image),
