@@ -477,26 +477,32 @@ lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__con
     margin-block-end: calc((1cap - 1lh) / 2);
   }
 
+  /* Take the frame padding out of the space AFTER the trailing caret.
+     A negative margin on the frame would put the caret over its click target. */
+  > .horizontal-divider + .provisional-paragraph {
+    --lexxy-frame-padding: 4px;
+  }
+
+  > .lexxy-content__table-wrapper + .provisional-paragraph {
+    --lexxy-frame-padding: 7px;
+  }
+
   > p.provisional-paragraph:last-child {
-    margin-block-end: -1lh;
+    margin-block-end: calc(-1lh - var(--lexxy-frame-padding, 0px));
 
     &.hidden {
-      margin-block-end: -0.5ch;
+      margin-block-end: calc(-0.5ch - var(--lexxy-frame-padding, 0px));
     }
   }
 
-  > :nth-last-child(1 of :not(.provisional-paragraph)).horizontal-divider,
+  > .horizontal-divider:last-child,
   > p:last-child > .horizontal-divider,
   > :is(ul, ol):last-child > li:last-child > .horizontal-divider {
     margin-block-end: -4px;
   }
 
-  > :nth-last-child(1 of :not(.provisional-paragraph)).lexxy-content__table-wrapper {
-    margin-block-end: -7px;
-
-    > table {
-      margin-block-end: 0;
-    }
+  > :nth-last-child(1 of :not(.provisional-paragraph)).lexxy-content__table-wrapper > table {
+    margin-block-end: 0;
   }
 
   /* Reserve the caret line inside the gutter. Firefox can reveal it
