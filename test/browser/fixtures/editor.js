@@ -1,3 +1,4 @@
+import "./editing_options.js"
 import "lexxy"
 import "lexxy/dragon"
 import { NativeAdapter } from "lexxy"

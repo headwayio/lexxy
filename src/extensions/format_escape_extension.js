@@ -1,4 +1,4 @@
-import { $createParagraphNode, $getSelection, $isRangeSelection, $splitNode, COMMAND_PRIORITY_HIGH, COMMAND_PRIORITY_NORMAL, INSERT_PARAGRAPH_COMMAND, KEY_ARROW_DOWN_COMMAND, ParagraphNode, defineExtension } from "lexical"
+import { $createParagraphNode, $getSelection, $isDecoratorNode, $isElementNode, $isRangeSelection, $splitNode, COMMAND_PRIORITY_HIGH, COMMAND_PRIORITY_NORMAL, INSERT_PARAGRAPH_COMMAND, KEY_ARROW_DOWN_COMMAND, ParagraphNode, defineExtension } from "lexical"
 import { CodeNode } from "@lexical/code"
 import { ListItemNode } from "@lexical/list"
 import { $isQuoteNode, QuoteNode } from "@lexical/rich-text"
@@ -39,7 +39,7 @@ export class FormatEscapeExtension extends LexxyExtension {
             (event) => $handleArrowDownInCodeBlock(event),
             COMMAND_PRIORITY_NORMAL
           ),
-          editor.registerNodeTransform(QuoteNode, $ensureQuoteHasParagraphChild)
+          editor.registerNodeTransform(QuoteNode, $wrapInlineQuoteChildren)
         )
       }
     })
@@ -75,6 +75,15 @@ function $escapeFromBlankBlockquoteParagraph() {
 
   const blockquote = paragraph.getParent()
   if ($isQuoteNode(blockquote)) {
+    // Don't exit when the cursor sits in the blockquote's ONLY paragraph and
+    // it's empty — that's the freshly-inserted state, where the user expects
+    // Enter to add a second line, not eject them out immediately. Falling
+    // through to Lexical's default creates another paragraph below; the exit
+    // happens on the next Enter (which sees a previous blank sibling).
+    if (paragraph.getPreviousSibling() === null && paragraph.getNextSibling() === null) {
+      return false
+    }
+
     const nonEmptySiblings = paragraph.getNextSiblings().filter(sibling => !$isBlankNode(sibling))
 
     if (nonEmptySiblings.length > 0) {
@@ -124,6 +133,53 @@ function $splitQuoteNode(node, paragraph) {
   paragraph.selectEnd()
 }
 
+// Empty quotes need a paragraph for Enter and paste. Only list-wrapped
+// quotes also need a paragraph around existing inline text for navigation.
+function $wrapInlineQuoteChildren(quoteNode) {
+  if (!quoteNode.isEmpty() && !$getNearestNodeOfType(quoteNode, ListItemNode)) return
+
+  const children = quoteNode.getChildren()
+
+  if (children.length === 0) {
+    quoteNode.append($createParagraphNode())
+    // Upstream behavior: keep the caret inside the quote after normalizing.
+    if ($containsRangeSelection(quoteNode)) quoteNode.getFirstChild().select()
+    return
+  }
+
+  // Group consecutive inline siblings; flush each run into its own ParagraphNode.
+  // Classification:
+  //   - TextNode and other leaf nodes: inline (wrap in paragraph)
+  //   - Inline ElementNodes (LinkNode, AutoLinkNode, MarkNode, …): inline
+  //   - Block ElementNodes (ParagraphNode, HeadingNode, …): block separator
+  //   - DecoratorNodes (attachments, images, HRs, embeds): block — leave
+  //     as direct children of the QuoteNode. Wrapping them in a Paragraph
+  //     fails Lexical reconciliation (error #14) because block-rendered
+  //     decorator figures aren't valid paragraph children.
+  let run = []
+  const runs = []
+  for (const child of children) {
+    const isInline = $isDecoratorNode(child)
+      ? false
+      : ($isElementNode(child) ? child.isInline() : true)
+    if (isInline) {
+      run.push(child)
+    } else {
+      if (run.length > 0) { runs.push(run); run = [] }
+    }
+  }
+  if (run.length > 0) runs.push(run)
+  if (runs.length === 0) return
+
+  for (const inlineRun of runs) {
+    const paragraph = $createParagraphNode()
+    inlineRun[0].insertBefore(paragraph)
+    for (const node of inlineRun) {
+      paragraph.append(node)
+    }
+  }
+}
+
 function $handleArrowDownInCodeBlock(event) {
   const selection = $getSelection()
   if (!$isRangeSelection(selection) || !selection.isCollapsed()) return false
@@ -140,11 +196,4 @@ function $handleArrowDownInCodeBlock(event) {
   }
 
   return false
-}
-
-function $ensureQuoteHasParagraphChild(quoteNode) {
-  if (!quoteNode.isEmpty()) return
-
-  quoteNode.append($createParagraphNode())
-  if ($containsRangeSelection(quoteNode)) quoteNode.getFirstChild().select()
 }

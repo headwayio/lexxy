@@ -13,6 +13,9 @@ import { CodeHighlightNode, CodeNode } from "@lexical/code"
 import { CODE, INLINE_CODE, TRANSFORMERS, registerMarkdownShortcuts } from "@lexical/markdown"
 import { HORIZONTAL_DIVIDER } from "../editor/markdown/horizontal_divider_transformer"
 import { registerMarkdownLeadingTagHandler } from "../editor/markdown/leading_tag_handler"
+import { registerImmediateBlockShortcuts } from "../editor/markdown/horizontal_rule_transformer"
+import { QUOTE_DOUBLEQUOTE_TRANSFORMER, QUOTE_PIPE_TRANSFORMER } from "../editor/markdown/quote_alias_transformers"
+import { registerListBlockShortcuts } from "../editor/markdown/list_heading_shortcut"
 
 import theme from "../config/theme"
 import { HorizontalDividerNode } from "../nodes/horizontal_divider_node"
@@ -331,6 +334,14 @@ export class LexicalEditorElement extends HTMLElement {
 
   get supportsMultiLine() {
     return this.config.get("multiLine") && !this.isSingleLineMode
+  }
+
+  get supportsBlockEditing() {
+    if (!this.supportsRichText || !this.supportsMultiLine) return false
+
+    const attribute = this.getAttribute("block-editing")
+    if (attribute === null) return this.config.get("blockEditing") === true
+    return attribute !== "false"
   }
 
   get supportsRichText() {
@@ -699,6 +710,10 @@ export class LexicalEditorElement extends HTMLElement {
           registerMarkdownShortcuts(this.editor, transformers),
           registerMarkdownLeadingTagHandler(this.editor, transformers)
         )
+        if (this.supportsBlockEditing) registered.push(registerListBlockShortcuts(this.editor))
+        if (this.hasAttribute("immediate-block-shortcuts") && this.getAttribute("immediate-block-shortcuts") !== "false") {
+          registered.push(registerImmediateBlockShortcuts(this.editor, { code: this.supportsCodeBlocks }))
+        }
       }
     } else {
       registered.push(registerPlainText(this.editor))
@@ -712,7 +727,9 @@ export class LexicalEditorElement extends HTMLElement {
     if (!this.supportsCodeBlocks) excluded.add(CODE)
     if (!this.supportsInlineCode) excluded.add(INLINE_CODE)
 
-    return [ ...TRANSFORMERS, HORIZONTAL_DIVIDER ].filter(transformer => !excluded.has(transformer))
+    const transformers = [ ...TRANSFORMERS, HORIZONTAL_DIVIDER ]
+    if (this.supportsBlockEditing) transformers.push(QUOTE_DOUBLEQUOTE_TRANSFORMER, QUOTE_PIPE_TRANSFORMER)
+    return transformers.filter(transformer => !excluded.has(transformer))
   }
 
   // Code nodes stay registered even when code blocks are disabled, because other
