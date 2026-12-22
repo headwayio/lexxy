@@ -411,6 +411,10 @@
      invalidating ancestor-dependent selectors and sibling layout elsewhere
      in the editor. */
   contain: layout style;
+  /* Strikethrough + underline combination */
+  s u, u s {
+    text-decoration: line-through underline;
+  }
 }
 
 :where(.lexxy-editor--drag-over) {
@@ -1356,5 +1360,478 @@ action-text-attachment[content-type^="application/vnd.actiontext"] {
     button {
       flex: 1;
     }
+  }
+}
+
+/* Block selection mode -------------------------------------------------------- */
+
+:where(.lexxy-editor__content).lexxy-editor--block-selection-active {
+  caret-color: transparent;
+  user-select: none;
+}
+
+:where(.lexxy-editor__content) {
+  --block-select-radius: 3px;
+
+  /* Notion-style uniform block highlight — opaque color (mixed with canvas)
+     prevents visual stacking when nested elements overlap.
+     Border-radius: only round the top of the first and bottom of the last
+     in a contiguous group so adjacent selections form a unified band. */
+  .lexxy-editor__block--selected,
+  .lexxy-editor__block--selected.lexxy-editor__block--focused {
+    --block-select-bg: color-mix(in oklch, var(--lexxy-color-accent-dark) 14%, var(--lexxy-color-canvas));
+    --block-select-pad: 6px;
+    position: relative;
+    z-index: 0; /* stacking context so ::after z-index: -1 stays visible */
+  }
+
+  /* Ensure list containers don't clip the selection pseudo-elements */
+  & ul:has(.lexxy-editor__block--selected),
+  & ol:has(.lexxy-editor__block--selected),
+  & li:has(.lexxy-editor__block--selected) {
+    overflow: visible;
+  }
+
+  /* Selection highlight as a pseudo-element with independent border-radius.
+     Non-list items: 7px left/6px top+bottom+right.
+     List items: 15px left of bullet (bullet is ~11px left of text, so
+     15px from bullet = 26px from content = inset-left: -26px). */
+  .lexxy-editor__block--selected::after {
+    content: "";
+    position: absolute;
+    inset: -6px -6px -6px -7px;
+    min-height: 36px;
+    background: var(--block-select-bg);
+    border-radius: var(--block-select-radius);
+    z-index: -1;
+    pointer-events: none;
+  }
+
+  /* List item highlights: extend 2px on each side for the base (28px on 24px items).
+     First/last extend 6px outward for rounded corners (32px). Standalone = 36px.
+     Flat-list margin of 6px produces 2px visible gaps between highlights. */
+  & li.lexxy-editor__block--selected::after {
+    min-height: auto;
+    top: -2px;
+    bottom: -2px;
+    left: calc(-2em - 7px);
+  }
+
+  & li:first-child.lexxy-editor__block--selected::after {
+    top: -6px;
+  }
+
+  /* Last item in a flat list: 32px (top=-2 + 24 + bottom=6) */
+  & li:last-child:not(.lexxy-nested-listitem).lexxy-editor__block--selected::after,
+  & li.lexxy-editor__block--selected:has(+ li.lexxy-nested-listitem:last-child)::after {
+    bottom: -6px;
+  }
+
+  /* Parent group following an unparented selected child: flush top
+     so there's a 2px gap (child extends 4px + 0px top + 6px margin = 2px gap). */
+  & li.lexxy-editor__block--flush-top.lexxy-editor__block--selected::after {
+    top: 0px;
+  }
+
+  /* Nested last item (inside a structural wrapper): 30px */
+  & li.lexxy-nested-listitem li:last-child:not(.lexxy-nested-listitem).lexxy-editor__block--selected::after {
+    bottom: -4px;
+  }
+
+
+  & li:only-child.lexxy-editor__block--selected::after {
+    top: -6px;
+    bottom: -6px;
+  }
+
+  /* Nested only-child: regular sizing, not standalone. A single item
+     inside a structural wrapper is a child, not a standalone bullet. */
+  & li.lexxy-nested-listitem li:only-child.lexxy-editor__block--selected::after {
+    top: -2px;
+    bottom: -2px;
+  }
+
+  /* Leaf reach overrides: JS (#syncLeafInsets) measures each selected
+     block's distance to its nearest document-order neighbor (descending
+     into wrappers to the adjacent content leaf) and sets
+     --leaf-top-inset / --leaf-bottom-inset as halfway-to-neighbor values.
+     Both sides of any pair extend equally, meeting at a 4px gap; a solo
+     selected block extends to the midpoint between itself and its
+     unselected neighbor. Covers LIs AND attachments/galleries.
+     Attribute selector ensures we only override the specific direction
+     the JS actually set (so an element with only --leaf-top-inset keeps
+     its default bottom inset from other rules). !important beats the
+     position-sensitive first-child / last-child / mixed-list / attachment
+     inset rules that would otherwise win on specificity. */
+  .lexxy-editor__block--selected.lexxy-editor__block--isolated-leaf[style*="--leaf-top-inset"]::after {
+    top: var(--leaf-top-inset);
+  }
+  .lexxy-editor__block--selected.lexxy-editor__block--isolated-leaf[style*="--leaf-bottom-inset"]::after {
+    bottom: var(--leaf-bottom-inset);
+  }
+
+  /* Contiguous selection groups (list items only — root blocks always have
+     margins so they keep full radius). JS marks adjacent selected LIs with
+     lexxy-editor__block--select-mid, and first/last at group boundaries.
+     Radius applied to the ::after pseudo-element. */
+  .lexxy-editor__block--select-mid:not(.lexxy-editor__block--select-first):not(.lexxy-editor__block--select-last)::after {
+    border-radius: 0;
+  }
+  .lexxy-editor__block--select-mid.lexxy-editor__block--select-first:not(.lexxy-editor__block--select-last)::after {
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+  .lexxy-editor__block--select-mid.lexxy-editor__block--select-last:not(.lexxy-editor__block--select-first)::after {
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+
+  /* Structural wrappers get highlighted only when their preceding sibling
+     is selected — this means the parent item is part of the selection, so
+     all children should be too. Prevents ancestor wrappers from lighting
+     up when only a deeply nested item is selected.
+
+     The wrapper's 6px margin-top is preserved here: the parent's ::after
+     extends down to cover the full wrapper area (including the gap and
+     any trapped child margins), so we don't need to tighten the flow
+     layout on selection — the highlight takes care of visual continuity. */
+  .lexxy-editor__block--selected + li.lexxy-nested-listitem:has(.lexxy-editor__block--selected) {
+    --block-select-bg: color-mix(in oklch, var(--lexxy-color-accent-dark) 14%, var(--lexxy-color-canvas));
+    position: relative;
+    z-index: 0; /* stacking context so ::after z-index: -1 stays visible */
+  }
+
+  /* Structural wrapper ::after is suppressed — the parent's ::after covers
+     the entire parent+children area via the --parent-selection-height variable.
+     Keeping the rule for wrappers whose parent isn't selected (edge cases). */
+  .lexxy-editor__block--selected + li.lexxy-nested-listitem:has(.lexxy-editor__block--selected)::after {
+    display: none;
+  }
+
+  /* The parent item's ::after pseudo extends downward to cover the gap
+     between itself and the structural wrapper. No box-shadow needed. */
+
+  /* Children inside a highlighted wrapper: suppress their own highlight
+     so the wrapper provides a single continuous highlight surface. */
+  .lexxy-editor__block--selected + li.lexxy-nested-listitem:has(.lexxy-editor__block--selected) .lexxy-editor__block--selected,
+  .lexxy-editor__block--selected + li.lexxy-nested-listitem:has(.lexxy-editor__block--selected) .lexxy-editor__block--selected.lexxy-editor__block--focused {
+    box-shadow: none;
+  }
+  .lexxy-editor__block--selected + li.lexxy-nested-listitem:has(.lexxy-editor__block--selected) .lexxy-editor__block--selected::after {
+    display: none;
+  }
+  /* Don't flip on the wrapper-marker (`#.` / `•` ::before) for descendants
+     inside a parent-takeover. The flip-on rule below at the bottom sets
+     `::before` opacity:1 when a wrapped LI gets --selected. Inside a
+     takeover, the parent's rectangle absorbs the descendant's identity —
+     a fully-opaque marker on every descendant reads as "Juliet (etc.) is
+     individually emphasized" overlaying the unified takeover, which is
+     exactly what the user complains about. Keep ::before at its normal
+     dimmed/hidden opacity instead. */
+  .lexxy-editor__block--selected + li.lexxy-nested-listitem:has(.lexxy-editor__block--selected) .lexxy-editor__block--selected::before {
+    opacity: 0;
+  }
+
+  /* Inner structural wrappers: suppress their ::after when already inside
+     a highlighted outer wrapper. Without this, each nesting level draws its
+     own rectangle at a stepped x-position instead of one solid rectangle. */
+  .lexxy-editor__block--selected + li.lexxy-nested-listitem:has(.lexxy-editor__block--selected) li.lexxy-nested-listitem::after {
+    display: none;
+  }
+
+  /* Parent with selected children: size ::after to cover the entire
+     parent+children area using a JS-set CSS variable. The parent's
+     ::after alone provides the highlight — no wrapper stitching needed. */
+  & li.lexxy-editor__block--selected:has(+ li.lexxy-nested-listitem .lexxy-editor__block--selected)::after {
+    height: var(--parent-selection-height, auto);
+    bottom: auto;
+    border-bottom-left-radius: var(--block-select-radius);
+    border-bottom-right-radius: var(--block-select-radius);
+  }
+
+  /* …but if the wrapper is followed by another selected regular li at the
+     same level (same outer-list group), flatten the parent's bottom corners
+     so it reads as part of a continuous highlight band, not a self-contained
+     card above an unrelated next item. Specificity bumped via the extra
+     `+ li.selected` clause in :has so this override wins. */
+  & li.lexxy-editor__block--selected:has(+ li.lexxy-nested-listitem + li.lexxy-editor__block--selected)::after {
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+
+  /* The parent item above the wrapper should also use the uniform shade
+     when its children are selected (not the darker focused shade). */
+  .lexxy-editor__block--focused:has(+ li.lexxy-nested-listitem .lexxy-editor__block--selected) {
+    --block-select-bg: color-mix(in oklch, var(--lexxy-color-accent-dark) 14%, var(--lexxy-color-canvas));
+  }
+
+  /* Bullet extension and gap bridging are handled by the ::after pseudo-element
+     (inset: -6px extends past the bullet and bridges adjacent item gaps). */
+
+  /* Code blocks: override z-index to NOT create a stacking context.
+     This lets the ::after (z-index: -1) paint below the code block's
+     opaque background in the parent context. A 6px solid outline in the
+     selection fill color provides the rounded selection border.
+     The box-shadow adds a subtle tint to the code bg. */
+  & pre.lexxy-editor__block--selected,
+  code[data-language].lexxy-editor__block--selected,
+  & pre.lexxy-editor__block--selected.lexxy-editor__block--focused,
+  code[data-language].lexxy-editor__block--selected.lexxy-editor__block--focused {
+    z-index: auto;
+    box-shadow: inset 0 0 0 1000px color-mix(in oklch, var(--lexxy-color-accent-dark) 7%, transparent);
+    outline: 6px solid var(--block-select-bg);
+    overflow: hidden;
+  }
+
+  /* Attachments: the ::after fills the same width as other block
+     selections. An inset box-shadow tints the card interior (the card's
+     opaque background covers the ::after within its bounds). The outline
+     provides the blue focus ring on the card itself. */
+  .attachment.lexxy-editor__block--selected,
+  .attachment.lexxy-editor__block--selected.lexxy-editor__block--focused {
+    outline: var(--lexxy-focus-ring-size) solid var(--lexxy-focus-ring-color);
+    outline-offset: var(--lexxy-focus-ring-offset);
+    box-shadow: inset 0 0 0 1000px color-mix(in oklch, var(--lexxy-color-accent-dark) 14%, transparent);
+  }
+  /* Compensate for the card's 1px border — ::after is positioned relative
+     to the padding box, so extend 1px extra on each side. */
+  .attachment.lexxy-editor__block--selected::after {
+    inset: -7px -7px -7px -8px;
+  }
+
+  /* When an attachment is wrapped inside a block-selected list item, the
+     list item already shows the highlight — suppress the inner card's
+     duplicated outline/tint so it doesn't read as a nested frame. */
+  & li.lexxy-editor__block--selected > .attachment.lexxy-editor__block--selected,
+  & li.lexxy-editor__block--selected > .attachment.lexxy-editor__block--selected.lexxy-editor__block--focused {
+    outline: none;
+    box-shadow: none;
+  }
+  & li.lexxy-editor__block--selected > .attachment.lexxy-editor__block--selected::after {
+    display: none;
+  }
+
+  /* Mixed lists: any ul/ol containing at least one wrapped block.
+     ALL items (wrapped and regular) get 12px margin and -4px insets
+     so every pair produces: 12 - 4 - 4 = 4px gap.
+     Pure regular-only lists keep their existing 6px/2px Notion-style sizing. */
+  :is(ul, ol):has(> li > h1, > li > h2, > li > h3, > li > h4, > li > h5, > li > h6, > li > blockquote, > li > figure, > li > .horizontal-divider, > li > pre, > li > code[data-language], > li > .lexxy-content__table-wrapper) {
+    > li:not(.lexxy-nested-listitem) {
+      margin-block: 12px;
+    }
+  }
+
+  /* All items in mixed lists: fixed -4px selection inset.
+     The nested variant bumps specificity to beat position-sensitive li rules. */
+  :is(ul, ol):has(> li > h1, > li > h2, > li > h3, > li > h4, > li > h5, > li > h6, > li > blockquote, > li > figure, > li > .horizontal-divider, > li > pre, > li > code[data-language], > li > .lexxy-content__table-wrapper) > li:not(.lexxy-nested-listitem).lexxy-editor__block--selected::after,
+  :is(ul, ol):has(> li > h1, > li > h2, > li > h3, > li > h4, > li > h5, > li > h6, > li > blockquote, > li > figure, > li > .horizontal-divider, > li > pre, > li > code[data-language], > li > .lexxy-content__table-wrapper) > li:not(.lexxy-nested-listitem).lexxy-editor__block--focused::after,
+  :is(li.lexxy-nested-listitem) :is(ul, ol):has(> li > h1, > li > h2, > li > h3, > li > h4, > li > h5, > li > h6, > li > blockquote, > li > figure, > li > .horizontal-divider, > li > pre, > li > code[data-language], > li > .lexxy-content__table-wrapper) > li:not(.lexxy-nested-listitem).lexxy-editor__block--selected::after,
+  :is(li.lexxy-nested-listitem) :is(ul, ol):has(> li > h1, > li > h2, > li > h3, > li > h4, > li > h5, > li > h6, > li > blockquote, > li > figure, > li > .horizontal-divider, > li > pre, > li > code[data-language], > li > .lexxy-content__table-wrapper) > li:not(.lexxy-nested-listitem).lexxy-editor__block--focused::after {
+    inset: -4px -4px -4px -39px;
+  }
+
+  /* Last child in nested mixed lists: -6px bottom bridges the 12px gap
+     at nesting boundaries (12 - 6 - 2 = 4px visual gap). Must beat the
+     mixed-list inset rule above, so uses the same context selector. */
+  :is(ul, ol):has(> li > h1, > li > h2, > li > h3, > li > h4, > li > h5, > li > h6, > li > blockquote, > li > figure, > li > .horizontal-divider, > li > pre, > li > code[data-language], > li > .lexxy-content__table-wrapper) > li:last-child:not(.lexxy-nested-listitem):is(.lexxy-editor__block--selected, .lexxy-editor__block--focused)::after,
+  :is(li.lexxy-nested-listitem) :is(ul, ol):has(> li > h1, > li > h2, > li > h3, > li > h4, > li > h5, > li > h6, > li > blockquote, > li > figure, > li > .horizontal-divider, > li > pre, > li > code[data-language], > li > .lexxy-content__table-wrapper) > li:last-child:not(.lexxy-nested-listitem):is(.lexxy-editor__block--selected, .lexxy-editor__block--focused)::after {
+    bottom: -6px;
+  }
+
+  /* Wrapped code blocks inside list items: the li's ::after provides
+     the selection. Override it to match the code block's 10px rounding
+     with 6px padding on top/right/bottom. Left side keeps bullet spacing.
+     Nested variant with :not(.lexxy-nested-listitem) bumps specificity to
+     (0,4,3), matching the highest position-sensitive li rules so the fixed
+     inset values win at any nesting depth. */
+  & li.lexxy-editor__block--selected:has(> code[data-language])::after,
+  & li.lexxy-editor__block--selected:has(> pre)::after,
+  & li.lexxy-editor__block--focused:has(> code[data-language])::after,
+  & li.lexxy-editor__block--focused:has(> pre)::after,
+  :is(li.lexxy-nested-listitem) li:not(.lexxy-nested-listitem).lexxy-editor__block--selected:has(> code[data-language])::after,
+  :is(li.lexxy-nested-listitem) li:not(.lexxy-nested-listitem).lexxy-editor__block--selected:has(> pre)::after,
+  :is(li.lexxy-nested-listitem) li:not(.lexxy-nested-listitem).lexxy-editor__block--focused:has(> code[data-language])::after,
+  :is(li.lexxy-nested-listitem) li:not(.lexxy-nested-listitem).lexxy-editor__block--focused:has(> pre)::after {
+    border-radius: var(--lexxy-code-block-radius);
+    inset: -4px -4px -4px -39px;
+  }
+
+  /* Wrapped code blocks: apply the same tint as top-level */
+  & li.lexxy-editor__block--selected > code[data-language],
+  & li.lexxy-editor__block--selected > pre,
+  & li.lexxy-editor__block--focused > code[data-language],
+  & li.lexxy-editor__block--focused > pre {
+    box-shadow: inset 0 0 0 1000px color-mix(in oklch, var(--lexxy-color-accent-dark) 7%, transparent);
+  }
+
+  /* Tables: use outline for the selection fill (same approach as code
+     blocks) since table cells have opaque backgrounds that hide ::after.
+     Suppress ::after and use a solid outline matching the selection color. */
+  .lexxy-content__table-wrapper {
+    padding: 7px;
+    margin: -6px -6px 10px -7px;
+  }
+
+  /* Tables: suppress the ::after (cells' opaque backgrounds hide it).
+     Padding/margin are always-on so selection doesn't shift content.
+     Only toggle the background color and cell tinting. */
+  .lexxy-content__table-wrapper.lexxy-editor__block--selected,
+  .lexxy-content__table-wrapper.lexxy-editor__block--focused {
+    background-color: var(--block-select-bg);
+    border-radius: var(--block-select-radius);
+  }
+
+  .lexxy-content__table-wrapper.lexxy-editor__block--selected::after,
+  .lexxy-content__table-wrapper.lexxy-editor__block--focused::after {
+    display: none;
+  }
+
+  .lexxy-content__table-wrapper.lexxy-editor__block--selected td,
+  .lexxy-content__table-wrapper.lexxy-editor__block--selected th,
+  .lexxy-content__table-wrapper.lexxy-editor__block--focused td,
+  .lexxy-content__table-wrapper.lexxy-editor__block--focused th {
+    background-color: var(--block-select-bg);
+  }
+
+  /* Wrapped tables inside list items: expand the li's ::after on
+     top/right/bottom to match the top-level table spacing. Left
+     side keeps the standard bullet-aligned inset. */
+  /* Table margin handled by the mixed-list rule above (12px). */
+
+  /* Reset the top-level table padding/margin for wrapped tables —
+     the li's ::after handles the selection fill instead. */
+  li > .lexxy-content__table-wrapper {
+    padding: 0;
+    margin: 0;
+  }
+
+  /* Nested variant with :not(.lexxy-nested-listitem) bumps specificity to
+     (0,4,3), matching the highest position-sensitive li rules so the fixed
+     inset values win at any nesting depth. */
+  & li.lexxy-editor__block--selected:has(> .lexxy-content__table-wrapper)::after,
+  & li.lexxy-editor__block--focused:has(> .lexxy-content__table-wrapper)::after,
+  :is(li.lexxy-nested-listitem) li:not(.lexxy-nested-listitem).lexxy-editor__block--selected:has(> .lexxy-content__table-wrapper)::after,
+  :is(li.lexxy-nested-listitem) li:not(.lexxy-nested-listitem).lexxy-editor__block--focused:has(> .lexxy-content__table-wrapper)::after {
+    border-radius: var(--block-select-radius);
+    inset: -4px -4px -4px -39px;
+  }
+
+  & li.lexxy-editor__block--selected:has(> .lexxy-content__table-wrapper) td,
+  & li.lexxy-editor__block--selected:has(> .lexxy-content__table-wrapper) th,
+  & li.lexxy-editor__block--focused:has(> .lexxy-content__table-wrapper) td,
+  & li.lexxy-editor__block--focused:has(> .lexxy-content__table-wrapper) th {
+    background-color: var(--block-select-bg);
+  }
+
+  & figure.horizontal-divider {
+    margin: 10px 0;
+    padding: 4px 0;
+    cursor: pointer;
+  }
+
+  /* Horizontal dividers: fill the figure exactly (padding provides
+     4px above/below the 1px line). The 10px margin keeps 4px visible
+     gaps from neighboring blocks whose ::after extends 6px. */
+  .horizontal-divider.lexxy-editor__block--selected::after,
+  .horizontal-divider.lexxy-editor__block--focused::after {
+    min-height: unset;
+    inset: 0 -7px;
+    border-radius: var(--block-select-radius);
+  }
+
+  /* Blockquotes: slightly darken the vertical bar so it stays visible
+     against the selection background (~25% darker than the unselected
+     ink-lighter). Applies to both standalone and list-wrapped quotes. */
+  & blockquote.lexxy-editor__block--selected,
+  & blockquote.lexxy-editor__block--focused,
+  & li.lexxy-editor__block--selected > blockquote,
+  & li.lexxy-editor__block--focused > blockquote {
+    border-inline-start-color: oklch(70% 0 0);
+  }
+
+  /* Standalone blockquote: the ::after (z-index: -1) paints above the
+     element's own border in CSS stacking context order, hiding the bar.
+     Hide the CSS border, extend ::after left by 3px to compensate for
+     the border width, and render the bar as a ::before at z-index: 1. */
+  & blockquote.lexxy-editor__block--selected,
+  & blockquote.lexxy-editor__block--focused {
+    border-inline-start-color: transparent;
+  }
+
+  & blockquote.lexxy-editor__block--selected::after,
+  & blockquote.lexxy-editor__block--focused::after {
+    inset-inline-start: -10px; /* -7px standard + 3px border compensation */
+  }
+
+  & blockquote.lexxy-editor__block--selected::before,
+  & blockquote.lexxy-editor__block--focused::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: -3px; /* align with border-box edge (abs positioning is relative to padding box) */
+    top: 0;
+    bottom: 0;
+    width: 3px;
+    background-color: oklch(70% 0 0);
+    z-index: 1;
+    pointer-events: none;
+  }
+
+  /* Show wrapped block bullet during block selection and hover */
+  & li:has(> h1, > h2, > h3, > h4, > h5, > h6, > pre, > code[data-language], > table, > blockquote, > figure, > .lexxy-content__table-wrapper, > .horizontal-divider) {
+    &.lexxy-editor__block--selected::before,
+    &.lexxy-editor__block--focused::before {
+      opacity: 1;
+    }
+  }
+
+  /* Hide the trailing <br> Lexical adds after decorator figures inside list
+     items. Without this, attachments/HRs in lists have an extra blank line. */
+  & li:has(> figure[data-lexical-decorator]) > br,
+  & li:has(> figure.attachment) > br {
+    display: none;
+  }
+
+  /* Dragged items: lighter shade + faded text instead of element opacity.
+     Element opacity creates separate stacking contexts per element, causing
+     double-layered shadows where parent and wrapper overlap. Uses a fixed
+     base color (not currentColor) to avoid recursive compounding on nested
+     elements where each child would get 30% of the already-faded parent. */
+  /* Dragged items: faded text + lighter selection background.
+     Color is set via inheritance (no * selector) so syntax tokens in code
+     blocks keep their explicit theme colors. Elements with their own color
+     rules (blockquote, links) get explicit overrides below. */
+  .lexxy-dragging,
+  .lexxy-dragging .lexxy-editor__block--selected,
+  .lexxy-dragging li.lexxy-nested-listitem {
+    --block-select-bg: color-mix(in oklch, var(--lexxy-color-accent-dark) 5%, var(--lexxy-color-canvas));
+  }
+  .lexxy-dragging {
+    color: color-mix(in oklch, var(--lexxy-color-ink, #1a1a1a) 30%, transparent);
+  }
+
+  /* Elements with their own color rules need explicit fade override */
+  .lexxy-dragging blockquote,
+  .lexxy-dragging a,
+  .lexxy-dragging figcaption,
+  .lexxy-dragging .lexxy-placeholder {
+    color: color-mix(in oklch, var(--lexxy-color-ink, #1a1a1a) 30%, transparent);
+  }
+
+  /* Code blocks: ::after overlay dims uniformly while keeping the dark
+     background opaque (no parent blue bleeding through) and preserving
+     syntax highlighting colors underneath. */
+  .lexxy-dragging pre,
+  .lexxy-dragging code[data-language] {
+    position: relative;
+  }
+  .lexxy-dragging pre::after,
+  .lexxy-dragging code[data-language]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: color-mix(in oklch, var(--lexxy-color-canvas, #fff) 40%, transparent);
+    border-radius: inherit;
+    pointer-events: none;
+    z-index: 1;
   }
 }

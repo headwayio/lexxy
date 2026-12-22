@@ -46,6 +46,7 @@ import { TablesExtension } from "../extensions/tables_extension"
 import { RewritableHistoryExtension } from "../extensions/rewritable_history_extension.js"
 import { AttachmentsExtension } from "../extensions/attachments_extension.js"
 import { FormatEscapeExtension } from "../extensions/format_escape_extension.js"
+import { BlockSelectionExtension } from "../extensions/block_selection_extension.js"
 import { LinkOpenerExtension } from "../extensions/link_opener_extension.js"
 import { LinkMergingExtension } from "../extensions/link_merging_extension.js"
 import { PreventLexicalTripleClickExtension } from "../extensions/prevent_lexical_triple_click_extension.js"
@@ -218,6 +219,16 @@ export class LexicalEditorElement extends HTMLElement {
     this.#requestValidityRefresh()
   }
 
+  /** True when one or more blocks are selected via drag-handle click or Cmd+click. */
+  get hasBlockSelection() {
+    return this.extensions?.get(BlockSelectionExtension)?.hasBlockSelection ?? false
+  }
+
+  /** Enter block select mode with all blocks selected. */
+  selectAllBlocks() {
+    this.extensions?.get(BlockSelectionExtension)?.selectAll()
+  }
+
   get toolbarElement() {
     if (!this.#hasToolbar) return null
 
@@ -235,6 +246,7 @@ export class LexicalEditorElement extends HTMLElement {
       RewritableHistoryExtension,
       AttachmentsExtension,
       FormatEscapeExtension,
+      BlockSelectionExtension,
       LinkOpenerExtension,
       LinkMergingExtension,
       PreventLexicalTripleClickExtension,
@@ -331,6 +343,14 @@ export class LexicalEditorElement extends HTMLElement {
 
   get supportsMultiLine() {
     return this.config.get("multiLine") && !this.isSingleLineMode
+  }
+
+  get supportsBlockEditing() {
+    if (!this.supportsRichText || !this.supportsMultiLine) return false
+
+    const attribute = this.getAttribute("block-editing")
+    if (attribute === null) return this.config.get("blockEditing") === true
+    return attribute !== "false"
   }
 
   get supportsRichText() {
@@ -486,6 +506,7 @@ export class LexicalEditorElement extends HTMLElement {
     this.#registerFileAcceptFilter()
     this.#attachDebugHooks()
     this.#attachToolbar()
+    this.extensions.initializeEditors()
 
     this.#setInternalFormValue(this.value, { suppressEvent: true })
     this.#synchronizeWithChanges()
@@ -875,7 +896,7 @@ export class LexicalEditorElement extends HTMLElement {
 
   #createDefaultToolbar() {
     const toolbar = createElement("lexxy-toolbar")
-    toolbar.innerHTML = LexicalToolbar.defaultTemplate
+    toolbar.appendChild(LexicalToolbar.cloneDefaultTemplate())
     toolbar.setAttribute("data-attachments", this.supportsAttachments) // Drives toolbar CSS styles
     toolbar.setAttribute("data-tables", this.supportsTables)
     toolbar.setAttribute("data-code-blocks", this.supportsCodeBlocks)

@@ -23,6 +23,7 @@ export function configure(config) {
 }
 export { default as Extension } from "./extensions/lexxy_extension"
 export * as Lexical from "lexical"
+export { BlockSelectionExtension } from "./extensions/block_selection_extension"
 
 // Define the elements after the current call stack, so a configure() call right after the import comes first. When
 // it did, define them in a microtask: it runs before the browser can paint, so editors already on the page don't show
