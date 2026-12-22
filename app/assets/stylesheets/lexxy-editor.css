@@ -453,7 +453,7 @@ lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__con
   /* Subtract half the leading using the first line's own font metrics. */
   &::before,
   > :first-child:is(h1, h2, h3, h4, h5, h6),
-  > p:first-child:not(.hidden):not(:has(> figure)),
+  > p:first-child:not(.provisional-paragraph):not(:has(> figure)),
   > :is(ul, ol):first-child > li:first-child:not(:has(> :is(
     h1, h2, h3, h4, h5, h6, figure, blockquote, pre, code[data-language], .lexxy-content__table-wrapper
   ))),
@@ -461,19 +461,24 @@ lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__con
     margin-block-start: calc((1cap - 1lh) / 2);
   }
 
-  /* Lexical inserts a half-character caret target before some decorators. */
-  > p.provisional-paragraph.hidden:first-child {
-    margin-block-start: -0.5ch;
+  /* Reserve the caret line inside the gutter. Firefox can reveal it
+     between pointer down and up, so the block below must stay put. */
+  > p.provisional-paragraph:first-child {
+    margin-block-start: calc(-1lh - var(--lexxy-content-margin));
+
+    &.hidden {
+      margin-block-start: -0.5ch;
+    }
   }
 
   /* A saved divider can be wrapped in a paragraph or a list item. */
-  > :nth-child(1 of :not(.hidden)).horizontal-divider,
+  > :nth-child(1 of :not(.provisional-paragraph)).horizontal-divider,
   > p:first-child > .horizontal-divider,
   > :is(ul, ol):first-child > li:first-child > .horizontal-divider {
     margin-block-start: -4px;
   }
 
-  > :nth-child(1 of :not(.hidden)) {
+  > :nth-child(1 of :not(.provisional-paragraph)) {
     &.lexxy-content__table-wrapper > table {
       margin-block-start: 0;
     }
