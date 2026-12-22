@@ -1,6 +1,8 @@
 import { $getSelection, $isRangeSelection } from "lexical"
 import { $getSelectionStyleValueForProperty } from "@lexical/selection"
 import { ToolbarDropdown } from "../toolbar_dropdown"
+import { colorLabel } from "../block_actions_menu"
+import { saveLastUsedColor } from "../../helpers/storage_helper"
 import { registerEventListener } from "../../helpers/listener_helper"
 import { createElement } from "../../helpers/html_helper"
 import { normalizeColorButtons } from "../../helpers/format_helper"
@@ -25,10 +27,16 @@ export class HighlightDropdown extends ToolbarDropdown {
     })
   }
 
+
   #registerButtonHandlers() {
     this.#colorButtons.forEach(button => {
       this.track(registerEventListener(button, "click", this.#handleColorButtonClick))
     })
+
+    const removeButton = this.panel.querySelector(REMOVE_HIGHLIGHT_SELECTOR)
+    if (removeButton) {
+      this.track(registerEventListener(removeButton, "click", this.#handleRemoveHighlightClick))
+    }
   }
 
   #setUpButtons() {
@@ -77,7 +85,15 @@ export class HighlightDropdown extends ToolbarDropdown {
 
     const { style, value } = button.dataset
 
+    saveLastUsedColor({ style, value, label: colorLabel(value, style) })
     this.editor.dispatchCommand("toggleHighlight", { [style]: value })
+    this.close()
+  }
+
+  #handleRemoveHighlightClick = (event) => {
+    event.preventDefault()
+
+    this.editor.dispatchCommand("removeHighlight")
     this.close()
   }
 

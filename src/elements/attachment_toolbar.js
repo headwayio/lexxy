@@ -2,8 +2,11 @@ import { $getNodeByKey, $setSelection, COMMAND_PRIORITY_HIGH, KEY_DOWN_COMMAND, 
 
 import { $createNodeSelectionWith, $selectedLabelledDecoratorNode, $singleSelectedNode } from "../helpers/lexical_helper"
 import { $isImageGalleryNode } from "../nodes/image_gallery_node"
+import Lexxy from "../config/lexxy"
+import AttachmentIcons from "./attachment_icons"
+import { openPreview, previewDetails } from "./attachment_preview"
 import AlternativeTextDialog from "../editor/attachments/alternative_text_dialog"
-import { createElement, isActiveAndVisible } from "../helpers/html_helper"
+import { createElement, dispatch, isActiveAndVisible } from "../helpers/html_helper"
 import { handleRollingTabIndex } from "../helpers/accessibility_helper"
 import { ListenerBin, registerEventListener } from "../helpers/listener_helper"
 
@@ -15,6 +18,9 @@ export class AttachmentToolbar extends HTMLElement {
   #listeners = new ListenerBin()
   #buttons = []
   #alternativeTextButton
+  #previewButton
+  #editButton
+  #closePreview
   #alternativeTextDialog
   #currentNodeKey = null
   #boundNodeKey
@@ -70,6 +76,7 @@ export class AttachmentToolbar extends HTMLElement {
     this.#listeners.dispose()
     this.#reflowObserver.disconnect()
     this.#presentationObserver.disconnect()
+    this.#closePreview?.()
     this.#alternativeTextDialog?.dispose()
     this.#controls?.dispose?.()
     this.#controls = null
@@ -99,6 +106,14 @@ export class AttachmentToolbar extends HTMLElement {
     const container = createElement("div", { className: "lexxy-floating-controls__group" })
     this.#buttonGroup = container
     container.hidden = Boolean(this.#controls)
+    if (!this.#controls && (Lexxy.global.get("previewModal") || Lexxy.global.get("attachmentActions"))) {
+      this.#previewButton = this.#createFileButton("preview", "Preview file")
+      container.appendChild(this.#previewButton)
+      if (Lexxy.global.get("attachmentActions")) {
+        this.#editButton = this.#createFileButton("edit", "Edit file")
+        container.appendChild(this.#editButton)
+      }
+    }
     container.appendChild(this.#createAlternativeTextButton())
     container.appendChild(this.#createRemoveButton())
     this.#alternativeTextDialog = new AlternativeTextDialog(this.#editorElement)
@@ -151,6 +166,24 @@ export class AttachmentToolbar extends HTMLElement {
         if (typeof node?.label === "string" && !$singleSelectedNode()?.is(node)) $setSelection($createNodeSelectionWith(node))
       }, { tag: SKIP_DOM_SELECTION_TAG })
     }
+  }
+
+  #createFileButton(action, label) {
+    const button = createElement("button", {
+      type: "button", ariaLabel: label, ariaHasPopup: "dialog", hidden: true, tabIndex: -1
+    })
+    button.innerHTML = AttachmentIcons[action]
+    this.#listeners.track(registerEventListener(button, "click", () => {
+      const details = this.#editor.read(() => previewDetails($getNodeByKey(this.#currentNodeKey)))
+      if (!details) return
+
+      // Dispatch on the editing host so a portaled files editor can route the
+      // action to its own controller. A host preview can cancel the default.
+      const detail = { ...details, fileUrl: details.blobUrl }
+      if (!dispatch(this.#editorElement, `lexxy:${action}-attachment`, detail, true)) return
+      if (action === "preview" && Lexxy.global.get("previewModal")) this.#closePreview = openPreview(details)
+    }))
+    return button
   }
 
   #createAlternativeTextButton() {
@@ -271,6 +304,11 @@ export class AttachmentToolbar extends HTMLElement {
 
     this.#editor.getEditorState().read(() => {
       const node = $getNodeByKey(nodeKey)
+      if (this.#previewButton) {
+        const details = previewDetails(node)
+        this.#previewButton.hidden = !details
+        if (this.#editButton) this.#editButton.hidden = !details || !/^(text\/|application\/(json|csv)$)/.test(details.contentType)
+      }
       this.#alternativeTextButton.toggleAttribute("hidden", !this.#canEditAlternativeText(node))
       this.dataset.nodeType = node.getType()
       this.dataset.presentation = this.#presentationOf(node, element)

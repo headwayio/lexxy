@@ -72,6 +72,19 @@
     color: inherit;
   }
 
+  mark[style*="background-color"] {
+    border-radius: 6px;
+    padding-block: 2px;
+
+    &[data-pad-start] {
+      padding-inline-start: 4px;
+    }
+
+    &[data-pad-end] {
+      padding-inline-end: 4px;
+    }
+  }
+
   blockquote {
     border-inline-start: 0.25em solid var(--lexxy-color-ink-lighter);
     font-style: italic;
@@ -138,21 +151,119 @@
     }
   }
 
-  ol, ul:not(:where(.lexxy-prompt-menu)) {
-    margin-inline-start: calc(var(--lexxy-content-margin) * 1.5);
-    padding: 0;
+  /* Wrapped blocks inside list items: zero the outer margin so list
+     rhythm (6px tight / 12px mixed) drives spacing uniformly. Without
+     this, each wrapped block's natural 16px bottom margin collapses
+     with the li's margin-bottom and widens the effective inter-li
+     margin to 16, producing an 8px visible gap (16 − 4 − 4) where
+     every other pair in a mixed list shows 4px. Apply to every block
+     type that has a non-zero natural margin at root level — figure,
+     .attachment, .attachment-gallery, headings, blockquote, pre,
+     code[data-language]. Tables and horizontal-dividers already have
+     their own scoped rules elsewhere. */
+  li > :is(h1, h2, h3, h4, h5, h6),
+  li > blockquote,
+  li > figure,
+  li > .attachment,
+  li > .attachment-gallery,
+  li > pre,
+  li > code[data-language] {
+    margin-block: 0;
   }
 
-  ul {
+  ol, ul:not(.lexxy-prompt-menu) {
+    margin-inline-start: 0;
+    padding-inline-start: 2em;
+    counter-reset: mixed-list;
+    list-style-type: none;
+
+    /* Flat lists: 6px margin produces 2px visible gap between block highlights
+       (each highlight extends 2px beyond the item box on each side). */
+    > li:not(:first-child):not(.lexxy-nested-listitem) {
+      margin-top: 6px;
+    }
+
+    /* Items after a structural wrapper: same 6px margin as other items. */
+    > li.lexxy-nested-listitem + li:not(.lexxy-nested-listitem) {
+      margin-top: 6px;
+    }
+  }
+
+  li[data-list-item-type="number"],
+  li[data-list-item-type="bullet"] {
+    position: relative;
+    line-height: 1.75;
+
+    &::marker {
+      content: none;
+    }
+
+    &::before {
+      position: absolute;
+      right: 100%;
+      top: -1px;
+      width: 2em;
+      display: inline-block;
+      text-align: center;
+    }
+  }
+
+  li[data-list-item-type="number"]:not(.lexxy-nested-listitem) {
+    counter-increment: mixed-list;
+
+    &::before {
+      content: counter(mixed-list) ".";
+    }
+  }
+
+  li[data-list-item-type="bullet"] {
+    &::before {
+      content: "";
+      transform: none;
+      height: 1lh;
+    }
+  }
+
+  li[data-bullet-depth="1"]::before {
+    background: radial-gradient(circle, currentColor 3px, transparent 3px) center / 6px 6px no-repeat;
+  }
+
+  li[data-bullet-depth="2"]::before {
+    background: radial-gradient(circle, transparent 1.5px, currentColor 1.5px, currentColor 3px, transparent 3px) center / 6px 6px no-repeat;
+  }
+
+  li[data-bullet-depth="3"]::before {
+    background: linear-gradient(currentColor, currentColor) center / 6px 6px no-repeat;
+  }
+
+  /* Fallback for lists without data-list-item-type (e.g. external content) */
+  ul:not(:has([data-list-item-type])) {
     list-style-type: disc;
   }
 
-  ol {
+  ol:not(:has([data-list-item-type])) {
     list-style-type: decimal;
   }
 
-  li:where(.lexxy-nested-listitem) {
+  /* Tighter indent for nested lists */
+  .lexxy-nested-listitem ol,
+  .lexxy-nested-listitem ul:not(.lexxy-prompt-menu) {
+    padding-inline-start: 2em;
+  }
+
+  /* First-child of a nested list stays flush with the parent row —
+     indenting a bullet should just shift it right, not push it down. */
+
+  li.lexxy-nested-listitem {
     list-style-type: none;
+
+    &::marker {
+      content: none;
+    }
+
+    &::before {
+      content: none;
+    }
 
     ol, ul {
       margin-block-end: 0;

@@ -4,6 +4,8 @@ const global = new Configuration({
   attachmentTagName: "action-text-attachment",
   attachmentContentTypeNamespace: "actiontext",
   authenticatedUploads: false,
+  previewModal: false,
+  attachmentActions: false,
   extensions: [],
   sanitizer: { attachmentContent: {} }
 })
@@ -12,6 +14,7 @@ const presets = new Configuration({
   default: {
     attachments: true,
     codeBlocks: true,
+    code: { tabSize: 2 },
     inlineCode: true,
     markdown: true,
     multiLine: true,

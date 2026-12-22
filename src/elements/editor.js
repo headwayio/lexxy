@@ -13,6 +13,9 @@ import { CodeHighlightNode, CodeNode } from "@lexical/code"
 import { CODE, INLINE_CODE, TRANSFORMERS, registerMarkdownShortcuts } from "@lexical/markdown"
 import { HORIZONTAL_DIVIDER } from "../editor/markdown/horizontal_divider_transformer"
 import { registerMarkdownLeadingTagHandler } from "../editor/markdown/leading_tag_handler"
+import { registerImmediateBlockShortcuts } from "../editor/markdown/horizontal_rule_transformer"
+import { QUOTE_DOUBLEQUOTE_TRANSFORMER, QUOTE_PIPE_TRANSFORMER } from "../editor/markdown/quote_alias_transformers"
+import { registerListBlockShortcuts } from "../editor/markdown/list_heading_shortcut"
 
 import theme from "../config/theme"
 import { HorizontalDividerNode } from "../nodes/horizontal_divider_node"
@@ -24,6 +27,7 @@ import Selection from "../editor/selection"
 import { createElement, dispatch, generateDomId, parseHtml, stripTrailingCodeBlockNewlines, trimLinkAddresses } from "../helpers/html_helper"
 import { isAttachmentSpacerTextNode, isEditorFocused } from "../helpers/lexical_helper"
 import { ListenerBin, registerEventListener } from "../helpers/listener_helper"
+import { syncWrapperMarkers } from "../editor/list_wrapper_markers"
 import LexicalToolbar from "./toolbar"
 import HeadingDropdown from "./dropdown/heading"
 import AriaAttributes from "../editor/aria_attributes"
@@ -46,6 +50,8 @@ import { TablesExtension } from "../extensions/tables_extension"
 import { RewritableHistoryExtension } from "../extensions/rewritable_history_extension.js"
 import { AttachmentsExtension } from "../extensions/attachments_extension.js"
 import { FormatEscapeExtension } from "../extensions/format_escape_extension.js"
+import { SlashCommandsExtension } from "../extensions/slash_commands_extension"
+import { BlockSelectionExtension } from "../extensions/block_selection_extension.js"
 import { LinkOpenerExtension } from "../extensions/link_opener_extension.js"
 import { LinkMergingExtension } from "../extensions/link_merging_extension.js"
 import { PreventLexicalTripleClickExtension } from "../extensions/prevent_lexical_triple_click_extension.js"
@@ -59,7 +65,7 @@ export class LexicalEditorElement extends HTMLElement {
   static debug = false
   static commands = [ "bold", "italic", "strikethrough" ]
 
-  static observedAttributes = [ "autocapitalize", "connected", "required" ]
+  static observedAttributes = [ "autocapitalize", "connected", "required", "block-handles" ]
 
   #initialValue = ""
   #hasLiveEditor = false
@@ -168,6 +174,15 @@ export class LexicalEditorElement extends HTMLElement {
     if (this.isConnected) this.#requestValidityRefresh()
   }
 
+  // attributeChangedCallback dispatches on `${name}ChangedCallback`, and this
+  // attribute is hyphenated, so the dispatch key is not a bare identifier.
+  "block-handlesChangedCallback"(oldValue, newValue) {
+    if (!this.isConnected) return
+
+    const show = newValue !== "false"
+    this.extensions?.get(BlockSelectionExtension)?.setShowHandles(show)
+  }
+
   formResetCallback() {
     this.#ariaAttributes.resetValidation()
     this.value = this.#initialValue
@@ -218,6 +233,16 @@ export class LexicalEditorElement extends HTMLElement {
     this.#requestValidityRefresh()
   }
 
+  /** True when one or more blocks are selected via drag-handle click or Cmd+click. */
+  get hasBlockSelection() {
+    return this.extensions?.get(BlockSelectionExtension)?.hasBlockSelection ?? false
+  }
+
+  /** Enter block select mode with all blocks selected. */
+  selectAllBlocks() {
+    this.extensions?.get(BlockSelectionExtension)?.selectAll()
+  }
+
   get toolbarElement() {
     if (!this.#hasToolbar) return null
 
@@ -235,6 +260,8 @@ export class LexicalEditorElement extends HTMLElement {
       RewritableHistoryExtension,
       AttachmentsExtension,
       FormatEscapeExtension,
+      BlockSelectionExtension,
+      SlashCommandsExtension,
       LinkOpenerExtension,
       LinkMergingExtension,
       PreventLexicalTripleClickExtension,
@@ -486,6 +513,8 @@ export class LexicalEditorElement extends HTMLElement {
     this.#registerFileAcceptFilter()
     this.#attachDebugHooks()
     this.#attachToolbar()
+    this.#applyCodeSettings()
+    this.extensions.initializeEditors()
 
     this.#setInternalFormValue(this.value, { suppressEvent: true })
     this.#synchronizeWithChanges()
@@ -624,6 +653,7 @@ export class LexicalEditorElement extends HTMLElement {
       this.#setInternalFormValue(this.value)
       this.#toggleEmptyStatus()
       this.#requestValidityRefresh()
+      if (dirtyElements.size && this.hasAttribute("data-block-editing")) syncWrapperMarkers(this.editorContentElement)
       this.dispatchAttributesChange(editorState)
     }))
   }
@@ -699,6 +729,10 @@ export class LexicalEditorElement extends HTMLElement {
           registerMarkdownShortcuts(this.editor, transformers),
           registerMarkdownLeadingTagHandler(this.editor, transformers)
         )
+        if (this.extensions.get(BlockSelectionExtension)) registered.push(registerListBlockShortcuts(this.editor))
+        if (this.hasAttribute("immediate-block-shortcuts") && this.getAttribute("immediate-block-shortcuts") !== "false") {
+          registered.push(registerImmediateBlockShortcuts(this.editor, { code: this.supportsCodeBlocks }))
+        }
       }
     } else {
       registered.push(registerPlainText(this.editor))
@@ -712,7 +746,7 @@ export class LexicalEditorElement extends HTMLElement {
     if (!this.supportsCodeBlocks) excluded.add(CODE)
     if (!this.supportsInlineCode) excluded.add(INLINE_CODE)
 
-    return [ ...TRANSFORMERS, HORIZONTAL_DIVIDER ].filter(transformer => !excluded.has(transformer))
+    return [ ...TRANSFORMERS, HORIZONTAL_DIVIDER, QUOTE_DOUBLEQUOTE_TRANSFORMER, QUOTE_PIPE_TRANSFORMER ].filter(transformer => !excluded.has(transformer))
   }
 
   // Code nodes stay registered even when code blocks are disabled, because other
@@ -846,6 +880,13 @@ export class LexicalEditorElement extends HTMLElement {
     }))
   }
 
+  #applyCodeSettings() {
+    const tabSize = this.config.get("code.tabSize")
+    if (tabSize) {
+      this.style.setProperty("--lexxy-code-tab-size", tabSize)
+    }
+  }
+
   #attachToolbar() {
     if (this.#hasToolbar) {
       // When Turbo renders a page, or HTML is inserted, the browser upgrades the new elements in document order, so
@@ -875,7 +916,7 @@ export class LexicalEditorElement extends HTMLElement {
 
   #createDefaultToolbar() {
     const toolbar = createElement("lexxy-toolbar")
-    toolbar.innerHTML = LexicalToolbar.defaultTemplate
+    toolbar.appendChild(LexicalToolbar.cloneDefaultTemplate())
     toolbar.setAttribute("data-attachments", this.supportsAttachments) // Drives toolbar CSS styles
     toolbar.setAttribute("data-tables", this.supportsTables)
     toolbar.setAttribute("data-code-blocks", this.supportsCodeBlocks)
