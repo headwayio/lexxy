@@ -93,7 +93,7 @@ test.describe("Prompt removed while a filter is pending", () => {
     await editor.send("#")
     await expect.poll(() => heldRequests.length).toBeGreaterThan(requestsBeforeTrigger)
 
-    await page.locator("lexxy-prompt").evaluate((el) => el.remove())
+    await page.locator("lexxy-prompt:not([dispatch-command])").evaluate((el) => el.remove())
     heldRequests.forEach((release) => release())
     await page.waitForTimeout(200)
 
