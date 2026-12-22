@@ -439,6 +439,102 @@
 
 :where(lexxy-editor[data-block-editing]) .lexxy-editor__content {
   padding-inline-start: var(--lexxy-block-handle-gutter);
+  padding-block: var(--lexxy-block-handle-gutter);
+}
+
+/* Align the first and last visible lines or block edges with the handle gutter.
+   The placeholder and the empty paragraph must share the same baseline. */
+lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__content {
+  /* Mixed lists normally add space between items, including before the first. */
+  > :is(ul, ol):first-child > li:first-child {
+    margin-block-start: 0;
+  }
+
+  /* Subtract half the leading using the first line's own font metrics. */
+  &::before,
+  > :first-child:is(h1, h2, h3, h4, h5, h6),
+  > p:first-child:not(.provisional-paragraph):not(:has(> figure)),
+  > :is(ul, ol):first-child > li:first-child:not(:has(> :is(
+    h1, h2, h3, h4, h5, h6, figure, blockquote, pre, code[data-language], .lexxy-content__table-wrapper
+  ))),
+  > :is(ul, ol):first-child > li:first-child > :is(h1, h2, h3, h4, h5, h6) {
+    margin-block-start: calc((1cap - 1lh) / 2);
+  }
+
+  /* Use the gutter in place of the final block's inter-block spacing. */
+  > :last-child,
+  > :has(+ .provisional-paragraph:last-child),
+  > :is(ul, ol):last-child > li:last-child {
+    margin-block-end: 0;
+  }
+
+  > :last-child:is(h1, h2, h3, h4, h5, h6),
+  > p:last-child:not(.provisional-paragraph):not(:has(> figure)),
+  > :is(ul, ol):last-child > li:last-child:not(:has(> :is(
+    h1, h2, h3, h4, h5, h6, figure, blockquote, pre, code[data-language], .lexxy-content__table-wrapper
+  ))),
+  > :is(ul, ol):last-child > li:last-child > :is(h1, h2, h3, h4, h5, h6) {
+    margin-block-end: calc((1cap - 1lh) / 2);
+  }
+
+  /* Take the frame padding out of the space AFTER the trailing caret.
+     A negative margin on the frame would put the caret over its click target. */
+  > .horizontal-divider + .provisional-paragraph {
+    --lexxy-frame-padding: 4px;
+  }
+
+  > .lexxy-content__table-wrapper + .provisional-paragraph {
+    --lexxy-frame-padding: 7px;
+  }
+
+  > p.provisional-paragraph:last-child {
+    margin-block-end: calc(-1lh - var(--lexxy-frame-padding, 0px));
+
+    &.hidden {
+      margin-block-end: calc(-0.5ch - var(--lexxy-frame-padding, 0px));
+    }
+  }
+
+  > .horizontal-divider:last-child,
+  > p:last-child > .horizontal-divider,
+  > :is(ul, ol):last-child > li:last-child > .horizontal-divider {
+    margin-block-end: -4px;
+  }
+
+  > :nth-last-child(1 of :not(.provisional-paragraph)).lexxy-content__table-wrapper > table {
+    margin-block-end: 0;
+  }
+
+  /* Reserve the caret line inside the gutter. Firefox can reveal it
+     between pointer down and up, so the block below must stay put. */
+  > p.provisional-paragraph:first-child {
+    margin-block-start: calc(-1lh - var(--lexxy-content-margin));
+
+    &.hidden {
+      margin-block-start: -0.5ch;
+    }
+  }
+
+  /* A saved divider can be wrapped in a paragraph or a list item. */
+  > :nth-child(1 of :not(.provisional-paragraph)).horizontal-divider,
+  > p:first-child > .horizontal-divider,
+  > :is(ul, ol):first-child > li:first-child > .horizontal-divider {
+    margin-block-start: -4px;
+  }
+
+  > :nth-child(1 of :not(.provisional-paragraph)) {
+    &.lexxy-content__table-wrapper > table {
+      margin-block-start: 0;
+    }
+
+    &.attachment {
+      margin-block-start: calc(-1 * var(--lexxy-attachment-gap));
+    }
+
+    &.attachment-gallery {
+      margin-block-start: calc(-1ch - var(--lexxy-attachment-gallery-gap));
+    }
+  }
 }
 
 :where(.lexxy-editor__content) {
