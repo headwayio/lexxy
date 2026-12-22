@@ -62,7 +62,12 @@ test.describe("Moving through a pinned toolbar with the keyboard", () => {
   })
 
   test("Shift+Tab from the text into the toolbar keeps the page scroll position", async ({ page, editor }) => {
-    await clickInPlace(page, editor.content.locator("p").nth(20))
+    // Keep the paragraph above the sticky toolbar (top 40px), inside the
+    // page's scroll padding, regardless of the editor's first-block inset.
+    const paragraph = editor.content.locator("p").nth(20)
+    await paragraph.evaluate(p => window.scrollBy(0, p.getBoundingClientRect().top - 20))
+    await clickInPlace(page, paragraph)
+    await expect(editor.content).toBeFocused()
     const scrollBefore = await scrollY(page)
 
     await page.keyboard.press("Shift+Tab")

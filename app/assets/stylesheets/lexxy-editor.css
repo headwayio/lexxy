@@ -439,13 +439,12 @@
 
 :where(lexxy-editor[data-block-editing]) .lexxy-editor__content {
   padding-inline-start: var(--lexxy-block-handle-gutter);
+  padding-block-start: var(--lexxy-block-handle-gutter);
 }
 
 /* Align the first visible line or block edge with the handle gutter.
    The placeholder and the empty paragraph must share the same baseline. */
 lexxy-editor[data-block-editing]:not([block-handles="false"]) .lexxy-editor__content {
-  padding-block-start: var(--lexxy-block-handle-gutter);
-
   /* Mixed lists normally add space between items, including before the first. */
   > :is(ul, ol):first-child > li:first-child {
     margin-block-start: 0;
